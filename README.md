@@ -17,6 +17,11 @@ to `meshd` over a Unix domain socket on Linux or an owner-only Named Pipe
 
 Built for [Kiroween 2026](https://kiroween.devpost.com/) (Frankenstein category).
 
+Current version: **1.0.0.dev1**, published as a GitHub pre-release:
+<https://github.com/JamesHu6657/agent-mesh-kiroween/releases/tag/v1.0.0.dev1>
+(Windows setup `.exe`, portable zip, Python wheel and `SHA256SUMS.txt`). Only pre-releases
+exist so far, so GitHub's "latest release" page is empty; use the link above.
+
 ## For Kiroween judges
 
 Mesh runs locally; there is no hosted app to log into. The shortest path through it, on a
@@ -76,7 +81,20 @@ python3 -m venv ~/.venvs/mesh
 
 Make sure the directory holding `mesh` is on your `PATH`, then run `mesh version`.
 
-### Windows (PowerShell, Python 3.12+)
+### Windows one-line install (desktop client + CLI, no Python needed)
+
+```powershell
+irm https://raw.githubusercontent.com/JamesHu6657/agent-mesh-kiroween/main/scripts/install.ps1 | iex
+```
+
+This per-user installer (PowerShell 5.1+, no admin) downloads the portable release zip,
+checks it against `SHA256SUMS.txt`, installs it under `%LOCALAPPDATA%\AgentMesh`, adds a
+`mesh.cmd` shim in `%USERPROFILE%\.local\bin` and a Start Menu shortcut. With no stable
+release yet, it picks the newest pre-release; set `AGENT_MESH_VERSION` to pin one. You can
+also download the setup `.exe` or portable zip from the release page above. Scoop and winget
+manifests are described in [`docs/desktop.md`](docs/desktop.md).
+
+### Windows from source (PowerShell, Python 3.12+)
 
 ```powershell
 git config --global core.longpaths true
@@ -114,10 +132,18 @@ installed local CLIs (`claude`, `codex`, `agy`, `droid`, `kiro`, `vibe`), lets y
 **one** Lead, automatically pairs a separate Worker (preserving `LEAD_CANNOT_BE_ASSIGNEE`),
 and lands directly in the project chat. Use the native folder picker to attach a local Git
 repository (auto-detecting branches and test commands), review the Lead's inline plan card,
-click its buttons (允许 Allow / 始终允许 Always allow / 拒绝 Reject) to approve or reject (chat only asks for revisions), and watch nested tasks run in real time. Closing
+click its buttons (**Allow / Always allow / Reject** in English, **允许 / 始终允许 / 拒绝** in
+Chinese) to approve or reject (chat only asks for revisions), and watch nested tasks run in real time. Closing
 the window hides to the Windows system tray while keeping `meshd` running; quitting stops
 nothing unless you explicitly choose to stop `meshd`. See [`docs/desktop.md`](docs/desktop.md)
 for security guarantees, installer build steps, and details.
+
+The desktop UI is available in **English** and **Simplified Chinese**. The default setting,
+automatic, uses `MESH_UI_LANG` (`en` or `zh-CN`) when it is set, otherwise the OS UI
+language (Windows UI language, or `LC_ALL` / `LC_MESSAGES` / `LANG` and the system locale
+elsewhere), falling back to English. You can pick a language under Settings → Interface
+Language; it switches immediately, including the tray menu and desktop notices, with no
+restart.
 
 ### CLI setup
 
@@ -343,7 +369,8 @@ python scripts/run_suite.py   # cross-platform (Linux and Windows)
 bash scripts/test.sh          # Linux/POSIX shell equivalent
 ```
 
-Runs the unit, integration and recovery tiers offline in under 10 minutes. The default
+Runs the unit, integration and recovery tiers offline in under 10 minutes on a fast
+machine; slower hardware takes longer. The default
 suite never starts a real vendor CLI; real-CLI probe, smoke and end-to-end tiers are
 opt-in and run only with explicit consent (see `tests/smoke/`).
 
