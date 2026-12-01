@@ -3,7 +3,7 @@
 import os
 import stat
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import mesh.constants as c
 from mesh.errors import MeshError

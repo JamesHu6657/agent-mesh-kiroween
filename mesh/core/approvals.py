@@ -9,30 +9,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import mesh.constants as c
 from mesh.core.canonical import canonical_json, compute_op_hash
-from mesh.core.clock import now_iso_utc, now_utc
+from mesh.core.clock import now_iso_utc
 from mesh.core.events import record_event
 from mesh.core.redact import SECRET_ENV_NAME_RE, redact, redact_value
 from mesh.core.ids import generate_id
+from mesh.core.settings import APPROVAL_CATEGORIES
 from mesh.errors import MeshError
 
-EXCLUDED_OP_PARAMS = {"idempotency_key", "dry_run", "approval", "format", "if_version"}
-
-DEFAULT_POLICIES = {
-    "config": "direct_only",
-    "lead_change": "direct_or_relayed",
-    "project_control": "direct_or_relayed",
-    "scope_change": "direct_or_relayed",
-    "permission_escalation": "direct_only",
-    "retry_over_limit": "direct_or_relayed",
-    "delete": "direct_or_relayed",
-    "deliver_to_base": "not_required",
-    "spend_money": "direct_or_relayed",
-    "deploy": "direct_or_relayed",
-    "delete_external": "direct_or_relayed",
-    "external_other": "direct_or_relayed",
-    "plan_dispatch": "direct_only",
-    "step_dispatch": "direct_only",
-}
+DEFAULT_POLICIES = APPROVAL_CATEGORIES
 
 
 def get_approval_policy(conn: sqlite3.Connection, category: str) -> str:
@@ -1016,6 +1000,45 @@ def cancel_open_approvals(conn, rows, actor_id, actor_kind, via, reason,
     return cancelled
 
 
+def _cancel_pending_category_approvals(
+    conn: sqlite3.Connection,
+    project_id: str,
+    category: str,
+    *,
+    from_mode: str,
+    to_mode: str,
+    actor_id: str,
+    actor_kind: str,
+    via: str,
+    request_id: Optional[str] = None,
+    k_user: Optional[bytes] = None,
+    sync_plan: bool = True,
+) -> List[str]:
+    rows = conn.execute(
+        """SELECT id, project_id, task_id, status
+           FROM approvals
+           WHERE project_id = ?
+             AND category = ?
+             AND status = 'pending'
+             AND consumed_at IS NULL
+           ORDER BY requested_at ASC, id ASC;""",
+        (project_id, category),
+    ).fetchall()
+    if not rows:
+        return []
+    return cancel_open_approvals(
+        conn,
+        rows,
+        actor_id=actor_id,
+        actor_kind=actor_kind,
+        via=via,
+        reason=f"permission_mode_changed:{from_mode}->{to_mode}",
+        request_id=request_id,
+        k_user=k_user,
+        sync_plan=sync_plan,
+    )
+
+
 def cancel_pending_step_dispatch_approvals(
     conn: sqlite3.Connection,
     project_id: str,
@@ -1043,25 +1066,15 @@ def cancel_pending_step_dispatch_approvals(
     """
     if from_mode != "supervised" or to_mode == "supervised":
         return []
-    rows = conn.execute(
-        """SELECT id, project_id, task_id, status
-           FROM approvals
-           WHERE project_id = ?
-             AND category = 'step_dispatch'
-             AND status = 'pending'
-             AND consumed_at IS NULL
-           ORDER BY requested_at ASC, id ASC;""",
-        (project_id,),
-    ).fetchall()
-    if not rows:
-        return []
-    return cancel_open_approvals(
+    return _cancel_pending_category_approvals(
         conn,
-        rows,
+        project_id,
+        "step_dispatch",
+        from_mode=from_mode,
+        to_mode=to_mode,
         actor_id=actor_id,
         actor_kind=actor_kind,
         via=via,
-        reason=f"permission_mode_changed:{from_mode}->{to_mode}",
         request_id=request_id,
         k_user=k_user,
     )
@@ -1089,25 +1102,15 @@ def cancel_pending_plan_dispatch_approvals(
     """
     if to_mode != "auto" or from_mode == "auto":
         return []
-    rows = conn.execute(
-        """SELECT id, project_id, task_id, status
-           FROM approvals
-           WHERE project_id = ?
-             AND category = 'plan_dispatch'
-             AND status = 'pending'
-             AND consumed_at IS NULL
-           ORDER BY requested_at ASC, id ASC;""",
-        (project_id,),
-    ).fetchall()
-    if not rows:
-        return []
-    return cancel_open_approvals(
+    return _cancel_pending_category_approvals(
         conn,
-        rows,
+        project_id,
+        "plan_dispatch",
+        from_mode=from_mode,
+        to_mode=to_mode,
         actor_id=actor_id,
         actor_kind=actor_kind,
         via=via,
-        reason=f"permission_mode_changed:{from_mode}->{to_mode}",
         request_id=request_id,
         k_user=k_user,
         sync_plan=False,

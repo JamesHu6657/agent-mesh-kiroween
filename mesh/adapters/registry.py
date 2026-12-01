@@ -1,9 +1,9 @@
 """Registry of model/agent execution adapters."""
 
-import os
 from typing import Any, Dict, List, Optional, Type
 
 import mesh.constants as c
+from mesh.core.settings import is_testing_mode
 from mesh.errors import MeshError
 from mesh.adapters.base import (
     Adapter,
@@ -48,12 +48,6 @@ STANDARD_ADAPTER_ORDER = [
     "openclaw",
     "none",
 ]
-
-
-def is_testing_mode(testing_mode: Optional[bool] = None) -> bool:
-    if testing_mode is not None:
-        return testing_mode
-    return os.environ.get("MESH_TESTING") == "1"
 
 
 def get_adapter(

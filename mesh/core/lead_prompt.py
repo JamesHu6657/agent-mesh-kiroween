@@ -262,22 +262,6 @@ def _cut_variable_sections(text: str, limit: int) -> str:
     return _cut_bytes("\n".join(lines[:first]), room) + "\n" + tail
 
 
-def _copy_task(task: Dict[str, Any]) -> Dict[str, Any]:
-    return dict(task)
-
-
-def _copy_approval(approval: Dict[str, Any]) -> Dict[str, Any]:
-    return dict(approval)
-
-
-def _copy_criterion(criterion: Dict[str, Any]) -> Dict[str, Any]:
-    return dict(criterion)
-
-
-def _copy_message(message: Dict[str, Any]) -> Dict[str, Any]:
-    return dict(message)
-
-
 def _message_body(message: Dict[str, Any]) -> Any:
     """The message payload as a JSON value (never re-encoded as a string)."""
     return message.get("payload")
@@ -762,12 +746,12 @@ def render_lead_prompt(inp: LeadPromptInput) -> RenderedLeadPrompt:
     #    (the caller's dicts are never mutated).
     kept_events = [dict(event) for event in events]
     kept_notes = [dict(note) for note in notes]
-    kept_tasks = [_copy_task(task) for task in tasks]
+    kept_tasks = [dict(task) for task in tasks]
     terminal_counts: Dict[str, int] = {}
-    kept_messages = [_copy_message(message) for message in messages]
+    kept_messages = [dict(message) for message in messages]
     bodies = [_message_body(m) for m in kept_messages]
-    kept_approvals = [_copy_approval(approval) for approval in approvals]
-    criteria = [_copy_criterion(criterion) for criterion in criteria]
+    kept_approvals = [dict(approval) for approval in approvals]
+    criteria = [dict(criterion) for criterion in criteria]
     kept_workers = [dict(w) for w in (inp.workers or [])]
     kept_chat = [dict(cm) for cm in (inp.chat_messages or [])]
     kept_plan: Optional[Dict[str, Any]] = None
@@ -820,15 +804,15 @@ def render_lead_prompt(inp: LeadPromptInput) -> RenderedLeadPrompt:
     # input, and rendering it per `build()` would count its cuts once per call.
     authority_lines = _authority_lines(inp.authority or {}, omitted)
 
-    def build() -> str:
+    def build(*, include_messages: bool = True) -> str:
         return _render(
             inp,
             kept_events,
             kept_notes,
             kept_tasks,
             terminal_counts,
-            kept_messages,
-            bodies,
+            kept_messages if include_messages else [],
+            bodies if include_messages else [],
             goal,
             criteria,
             kept_approvals,
@@ -843,25 +827,7 @@ def render_lead_prompt(inp: LeadPromptInput) -> RenderedLeadPrompt:
 
     def build_without_messages() -> str:
         """The prompt as it would be with no pending message at all."""
-        return _render(
-            inp,
-            kept_events,
-            kept_notes,
-            kept_tasks,
-            terminal_counts,
-            [],
-            [],
-            goal,
-            criteria,
-            kept_approvals,
-            authority_lines,
-            omitted,
-            last_resort,
-            workers=kept_workers,
-            active_plan=kept_plan,
-            active_plan_steps=active_plan_steps,
-            chat_messages=kept_chat,
-        )
+        return build(include_messages=False)
 
     text = build()
 

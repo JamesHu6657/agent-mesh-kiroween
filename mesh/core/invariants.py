@@ -697,30 +697,12 @@ def _superseding_merge_info(
     return mc, o_base
 
 
-def _superseding_merge_commit(
-    conn: sqlite3.Connection,
-    task_id: str,
-    merged_shas: set,
-    *,
-    other_override: Optional[str] = None,
-) -> Optional[str]:
-    """Verified merge_commit of the superseding ``merged`` task in the same project, or None."""
-    mc, _ = _superseding_merge_info(conn, task_id, merged_shas, other_override=other_override)
-    return mc
-
-
 def _merge_commit_parents(git: Any, repo: str, mc: str) -> List[str]:
     """All parents of a merge commit; fail closed on git error."""
     cp = git(["log", "-1", "--format=%P", mc], repo)
     if cp.returncode != 0:
         raise RuntimeError(f"git log failed (rc {cp.returncode})")
     return cp.stdout.split()
-
-
-def _merge_commit_branch_tips(git: Any, repo: str, mc: str) -> List[str]:
-    """Non-first parents (merged branch tip(s)) of a merge commit; fail closed on git error."""
-    parents = _merge_commit_parents(git, repo, mc)
-    return parents[1:] if len(parents) >= 2 else []
 
 
 def _noop_merge_carries_tip(git: Any, mrow: Any, mj: Dict[str, Any], mc: str) -> bool:

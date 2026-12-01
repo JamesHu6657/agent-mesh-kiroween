@@ -24,67 +24,16 @@ def parse_positive_int(val: Any, param_name: str = "max_concurrency", allow_str:
     """
     err_msg = f"{param_name} must be a positive integer (1..9223372036854775807); got '{val}'"
 
-    # Reject booleans (in Python bool is a subclass of int: isinstance(True, int) == True!)
-    if isinstance(val, bool):
-        raise MeshError(
-            code=c.INVALID_CONCURRENCY,
-            exit_code=c.EXIT_USAGE,
-            message=err_msg,
-            details={"param": param_name, "got": val},
-        )
-
-    # Reject float
-    if isinstance(val, float):
-        raise MeshError(
-            code=c.INVALID_CONCURRENCY,
-            exit_code=c.EXIT_USAGE,
-            message=err_msg,
-            details={"param": param_name, "got": val},
-        )
-
-    if val is None:
-        raise MeshError(
-            code=c.INVALID_CONCURRENCY,
-            exit_code=c.EXIT_USAGE,
-            message=err_msg,
-            details={"param": param_name, "got": val},
-        )
-
-    if isinstance(val, int):
+    if isinstance(val, int) and not isinstance(val, bool):
         if 1 <= val <= MAX_INT64:
             return val
-        raise MeshError(
-            code=c.INVALID_CONCURRENCY,
-            exit_code=c.EXIT_USAGE,
-            message=err_msg,
-            details={"param": param_name, "got": val},
-        )
-
-    if isinstance(val, str) and allow_str:
-        if not POSITIVE_INT_RE.match(val):
-            raise MeshError(
-                code=c.INVALID_CONCURRENCY,
-                exit_code=c.EXIT_USAGE,
-                message=err_msg,
-                details={"param": param_name, "got": val},
-            )
+    elif allow_str and isinstance(val, str) and POSITIVE_INT_RE.match(val):
         try:
             int_val = int(val)
         except ValueError:
-            raise MeshError(
-                code=c.INVALID_CONCURRENCY,
-                exit_code=c.EXIT_USAGE,
-                message=err_msg,
-                details={"param": param_name, "got": val},
-            )
+            int_val = 0
         if 1 <= int_val <= MAX_INT64:
             return int_val
-        raise MeshError(
-            code=c.INVALID_CONCURRENCY,
-            exit_code=c.EXIT_USAGE,
-            message=err_msg,
-            details={"param": param_name, "got": val},
-        )
 
     raise MeshError(
         code=c.INVALID_CONCURRENCY,
