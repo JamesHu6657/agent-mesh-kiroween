@@ -6,7 +6,6 @@ import gc
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,7 +17,7 @@ from unittest import mock
 import mesh.constants as c
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc, parse_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.events import record_event
 from mesh.core.invariants import check_i7_event_hash_chain, check_i8_cancelling_and_leases
 from mesh.core.settings import validate_setting

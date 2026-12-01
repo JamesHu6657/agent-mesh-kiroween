@@ -16,7 +16,7 @@ from unittest import mock
 
 import mesh.constants as c
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.repos import is_registered_worktree, setup_integration
 from mesh.core.workspaces import get_workspaces_root, ws_delete_reservation_key
 from mesh.daemon import merge

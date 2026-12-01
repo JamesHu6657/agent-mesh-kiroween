@@ -84,6 +84,7 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
             max_concurrency=2,
             use_setup_cli=True,
             default_launch_models=(["fake-model"], None),
+            token_ttl="1h",
         )
 
     def _verify_audit(self) -> None:

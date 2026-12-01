@@ -16,7 +16,7 @@ from unittest import mock
 import mesh.constants as c
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.ids import generate_id
 from mesh.core.redact import redact
 from mesh.core.workspaces import is_approval_pinned_by_ws_reservation, ws_delete_reservation_key

@@ -4,11 +4,10 @@ ACC: F6, D12
 """
 
 import json
-import os
 import shutil
 import tempfile
 import unittest
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import mesh.constants as c
 from tests.helpers import MeshHarness

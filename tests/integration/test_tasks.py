@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import mesh.constants as c
 from tests.helpers import MeshHarness, serial

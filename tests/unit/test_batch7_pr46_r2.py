@@ -17,7 +17,7 @@ from mesh.cli.commands import setup as setup_cli
 from mesh.cli.commands import task as task_cli
 from mesh.cli.main import main as cli_main
 from mesh.client import MeshClient
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.daemon.handlers.adapter import _extract_adapter_id
 from mesh.daemon.handlers.agent import handle_agent_create, handle_agent_update
 from mesh.daemon.handlers.approval import handle_approval_request

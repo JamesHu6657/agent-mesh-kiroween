@@ -15,7 +15,7 @@ import mesh.constants as c
 from mesh.core import gitops
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.invariants import check_i7_event_hash_chain, check_i8_cancelling_and_leases
 from mesh.daemon import merge, recovery
 from mesh.daemon.handlers import run as run_handlers

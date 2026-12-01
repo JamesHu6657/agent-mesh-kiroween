@@ -7,8 +7,6 @@ import os
 import shutil
 import socket
 import sqlite3
-
-from tests.helpers import fake_peer_creds
 import subprocess
 import tempfile
 import unittest
@@ -35,7 +33,7 @@ from mesh.daemon.merge import _run_merge_pipeline
 from mesh.daemon.server import DaemonServer, idempotency_partition
 from mesh.daemon.supervisor import _task_auto_submit
 from mesh.errors import MeshError
-from tests.helpers import make_test_ctx
+from tests.helpers import fake_peer_creds, make_test_ctx
 
 
 def _setup_db(tmpdir: str) -> sqlite3.Connection:

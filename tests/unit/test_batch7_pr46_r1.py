@@ -18,7 +18,7 @@ from mesh.cli.commands import agent as agent_cli
 from mesh.cli.commands import setup as setup_cli
 from mesh.cli.main import main as cli_main
 from mesh.client import MeshClient
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.daemon.handlers.agent import handle_agent_create, handle_agent_token_issue
 from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.supervisor import _vendor_nonzero_failure

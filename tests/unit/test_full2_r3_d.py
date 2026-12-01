@@ -20,7 +20,6 @@ import asyncio
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +29,7 @@ import unittest
 from unittest import mock
 
 import mesh.constants as c
-from mesh.core import policy, repos
+from mesh.core import policy
 from mesh.core.clock import now_iso_utc
 from mesh.core.db import init_db, transaction
 from mesh.core.lead_actions import (
@@ -45,8 +44,6 @@ from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.handlers.event import _stream_still_authorized, handle_event_list, handle_event_tail_live
 from mesh.daemon.merge import reviewed_head
 from mesh.errors import MeshError
-from mesh.platform import proc as plat_proc
-from tests.gitfixture import GitFixture
 from tests.helpers import wait_until as _wait_until
 from tests.unit.test_full2_r2_d import _LeftoversGitTestBase, _kill_proc
 

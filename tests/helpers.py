@@ -818,6 +818,7 @@ class MeshHarness:
         use_setup_cli: bool = False,
         default_launch_models: Optional[Tuple[List[str], Optional[str]]] = (["m-a", "m-b"], "m-a"),
         token_file_ext: Optional[str] = None,
+        token_ttl: Optional[str] = None,
     ) -> str:
         """Register an agent via CLI and return its issued token."""
         if delivery == "launch" and default_launch_models is not None:
@@ -854,7 +855,10 @@ class MeshHarness:
         rc, resp = run_cli(*args, user=True)
         assert rc == 0, f"agent create {name} failed: {resp}"
 
-        rc_tok, tok_resp = run_cli("agent", "token", "issue", name, user=True)
+        tok_args = ["agent", "token", "issue", name]
+        if token_ttl:
+            tok_args.extend(["--expires-in", token_ttl])
+        rc_tok, tok_resp = run_cli(*tok_args, user=True)
         assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
         token = tok_resp["data"]["token"]
 

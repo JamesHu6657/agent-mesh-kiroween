@@ -20,7 +20,7 @@ from mesh.core import gitops, repos
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.auth import generate_agent_token
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.events import record_event
 from mesh.core.ids import generate_id
 from mesh.daemon import recovery

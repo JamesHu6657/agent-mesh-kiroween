@@ -22,7 +22,7 @@ from mesh.cli.commands import setup as setup_cli
 from mesh.cli.main import main as cli_main
 from mesh.client import MeshClient
 from mesh.core import gitops, init as mesh_init, passphrase as mesh_passphrase, settings, workspaces
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.ids import generate_id
 from mesh.daemon.handlers import agent as agent_handlers
 from mesh.daemon.handlers import config as config_handlers

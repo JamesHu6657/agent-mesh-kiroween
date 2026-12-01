@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import mesh.constants as c
 from mesh.core.proc import get_proc_environ

@@ -30,7 +30,7 @@ from mesh.cli.commands import setup as setup_cli
 from mesh.cli.commands import task as task_cli
 from mesh.cli.main import main as cli_main
 from mesh.client import MeshClient
-from mesh.core.db import connect, init_db, transaction
+from mesh.core.db import connect, transaction
 from mesh.core.invariants import check_invariants
 from mesh.daemon.handlers.adapter import handle_adapter_probe
 from mesh.daemon.handlers.agent import handle_agent_create

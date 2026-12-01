@@ -30,7 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from mesh.platform import paths as plat_paths, perms as plat_perms
 from tests.helpers import MeshHarness, rmtree_deep
@@ -355,6 +355,7 @@ class GitMeshHarness(MeshHarness):
         criterion: str = "C1",
         lead: str = "lead1",
         token: Optional[str] = None,
+        before_submit: Optional[Callable[[str], None]] = None,
     ) -> Tuple[str, str]:
         """Create a K0 repo (optionally with a gitlink) and register a project on it."""
         repo = self.git_fixture.make_k0(name, identity=identity)
@@ -363,6 +364,8 @@ class GitMeshHarness(MeshHarness):
             self.git_fixture.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base_sha},vendor_sub")
             os.makedirs(os.path.join(repo, "vendor_sub"), exist_ok=True)
             self.git_fixture.git(repo, "commit", "-q", "-m", "add gitlink vendor_sub")
+        if before_submit is not None:
+            before_submit(repo)
         subcmd = ("intake", "submit") if via == "intake" else ("project", "create")
         proj_title = title if title is not None else (f"Code {name}" if via == "intake" else f"P-{name}")
         cli_kw = {"token": token} if token is not None else {"user": True}

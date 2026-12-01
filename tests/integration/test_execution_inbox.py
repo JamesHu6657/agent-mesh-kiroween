@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import mesh.constants as c
 from mesh.platform.paths import strip_trailing_seps

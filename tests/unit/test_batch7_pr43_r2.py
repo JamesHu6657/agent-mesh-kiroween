@@ -5,11 +5,10 @@ import asyncio
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import unittest
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from unittest import mock
 
 import mesh.constants as c

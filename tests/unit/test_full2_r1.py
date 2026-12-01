@@ -40,10 +40,7 @@ from mesh.daemon.handlers.project import handle_project_deliver
 from mesh.daemon.server import DaemonServer, idempotency_partition
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
-
-
-from tests.helpers import make_test_ctx
+from tests.helpers import fake_peer_creds, make_test_ctx
 
 
 def _make_ctx(conn: sqlite3.Connection, home: str, cmd: str, args: dict) -> HandlerContext:

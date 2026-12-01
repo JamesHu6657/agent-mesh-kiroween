@@ -18,8 +18,6 @@ from mesh.daemon import merge, recovery
 from mesh.daemon.handlers import run as run_handlers
 from mesh.daemon.handlers.approval import handle_approval_approve
 from mesh.daemon.handlers.base import HandlerContext
-from tests.gitfixture import GitFixture
-from tests.helpers import make_test_ctx, restore_accessible_for_test, set_inaccessible_for_test, setup_home_and_db
 from mesh.daemon.handlers.run import (
     _prune_skip_reason,
     execute_workspace_prune_plan,
@@ -27,6 +25,7 @@ from mesh.daemon.handlers.run import (
     prepare_workspace_prune,
 )
 from tests.gitfixture import GitFixture
+from tests.helpers import make_test_ctx, restore_accessible_for_test, set_inaccessible_for_test, setup_home_and_db
 
 # Calls merge.run_merge_pipeline scanning real /proc.
 MESH_PROC_LOCK = "shared"
