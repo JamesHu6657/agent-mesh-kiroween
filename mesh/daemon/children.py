@@ -355,63 +355,40 @@ def run_registered_bounded(
     t_out.start()
     t_err.start()
 
+    def _kill_and_drain() -> None:
+        _kill_after_timeout(proc, own_group)
+        try:
+            proc.wait(timeout=POST_KILL_DRAIN_S)
+        except subprocess.TimeoutExpired:
+            pass
+        if sys.platform != "win32":
+            for f in (proc.stdout, proc.stderr):
+                try:
+                    if f is not None:
+                        f.close()
+                except OSError:
+                    pass
+        t_out.join(timeout=POST_KILL_DRAIN_S)
+        t_err.join(timeout=POST_KILL_DRAIN_S)
+
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     try:
         wait_s = None if deadline is None else max(0.0, deadline - time.monotonic())
         finished_out = out_done.wait(timeout=wait_s)
         if cap_hit.is_set():
-            _kill_after_timeout(proc, own_group)
-            try:
-                proc.wait(timeout=POST_KILL_DRAIN_S)
-            except subprocess.TimeoutExpired:
-                pass
-            if sys.platform != "win32":
-                for f in (proc.stdout, proc.stderr):
-                    try:
-                        if f is not None:
-                            f.close()
-                    except OSError:
-                        pass
-            t_out.join(timeout=POST_KILL_DRAIN_S)
-            t_err.join(timeout=POST_KILL_DRAIN_S)
+            _kill_and_drain()
             rc = proc.returncode if proc.returncode is not None else -9
             return rc, b"".join(out_chunks), b"".join(err_chunks), True
 
         if not finished_out:
-            _kill_after_timeout(proc, own_group)
-            try:
-                proc.wait(timeout=POST_KILL_DRAIN_S)
-            except subprocess.TimeoutExpired:
-                pass
-            if sys.platform != "win32":
-                for f in (proc.stdout, proc.stderr):
-                    try:
-                        if f is not None:
-                            f.close()
-                    except OSError:
-                        pass
-            t_out.join(timeout=POST_KILL_DRAIN_S)
-            t_err.join(timeout=POST_KILL_DRAIN_S)
+            _kill_and_drain()
             raise subprocess.TimeoutExpired(argv, timeout, output=b"".join(out_chunks), stderr=b"".join(err_chunks))
 
         rem = None if deadline is None else max(0.0, deadline - time.monotonic())
         try:
             proc.wait(timeout=rem)
         except subprocess.TimeoutExpired:
-            _kill_after_timeout(proc, own_group)
-            try:
-                proc.wait(timeout=POST_KILL_DRAIN_S)
-            except subprocess.TimeoutExpired:
-                pass
-            if sys.platform != "win32":
-                for f in (proc.stdout, proc.stderr):
-                    try:
-                        if f is not None:
-                            f.close()
-                    except OSError:
-                        pass
-            t_out.join(timeout=POST_KILL_DRAIN_S)
-            t_err.join(timeout=POST_KILL_DRAIN_S)
+            _kill_and_drain()
             raise subprocess.TimeoutExpired(argv, timeout, output=b"".join(out_chunks), stderr=b"".join(err_chunks))
 
         t_out.join(timeout=POST_KILL_DRAIN_S)

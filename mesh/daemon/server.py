@@ -336,10 +336,6 @@ def _conn_limits() -> Tuple[int, float]:
     return MAX_CONNECTIONS, INITIAL_READ_TIMEOUT_S
 
 PLANNED_COMMAND_MILESTONES = {
-    # Task commands
-    # Intake / Project
-    # Workspace
-    # Top
     "top": None,
 }
 

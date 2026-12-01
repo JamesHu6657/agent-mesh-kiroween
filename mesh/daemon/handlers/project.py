@@ -204,7 +204,7 @@ def _handle_intake_submit(ctx: HandlerContext) -> HandlerResult:
                 details={"param": "message"},
             )
 
-        event = record_event(
+        record_event(
             conn=ctx.conn,
             type_="project.request_received",
             actor_id=ctx.principal["id"],
@@ -393,7 +393,6 @@ def _handle_intake_submit(ctx: HandlerContext) -> HandlerResult:
             warnings.append(msg)
 
     lead_id = arow["id"]
-    lead_delivery = arow["delivery"]
 
     # P3-5: A non-user agent with `intake` cannot bypass plan_gate_mode by creating an
     # ungated sibling project assigned to a lead that currently leads an active gated project.
@@ -506,7 +505,7 @@ def _handle_intake_submit(ctx: HandlerContext) -> HandlerResult:
     )
     _lead_dir_effect(ctx, prj_id, lead_id)  # §10.1 lead dir at P1 (after COMMIT)
 
-    event = record_event(
+    record_event(
         conn=ctx.conn,
         type_="project.created",
         actor_id=ctx.principal["id"],

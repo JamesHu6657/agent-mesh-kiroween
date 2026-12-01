@@ -5091,41 +5091,6 @@ class DesktopBridge:
                     return
 
 
-_JS_API_PUBLIC_METHODS: frozenset[str] = frozenset(
-    {
-        "capabilities",
-        "auth_status",
-        "set_passphrase",
-        "clear_passphrase",
-        "pipe_info",
-        "connection_state",
-        "home_status",
-        "initialize_home",
-        "detect_local_clis",
-        "pick_folder",
-        "inspect_repo_folder",
-        "desktop_prefs",
-        "set_desktop_prefs",
-        "quit_app",
-        "call",
-        "daemon_status",
-        "start_daemon",
-        "stop_daemon",
-        "doctor_report",
-        "poll_events",
-        "reconnect_now",
-        "window_minimize",
-        "window_toggle_maximize",
-        "window_restore_for_drag",
-        "window_drag_move",
-        "window_drag_end",
-        "window_resize_start",
-        "window_resize",
-        "window_resize_end",
-        "window_close",
-    }
-)
-
 _EMPTY_BUILTINS: types.MappingProxyType[str, Any] = types.MappingProxyType({})
 
 
