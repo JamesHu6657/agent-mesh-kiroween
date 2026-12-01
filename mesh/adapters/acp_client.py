@@ -33,7 +33,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from mesh.constants import build_external_env
 from mesh.core.redact import collect_exact_values, redact, redact_value
@@ -71,6 +71,7 @@ _SINGLE_PATH_KEY_NORMS = frozenset({
     "filepath",
     "file",
     "filename",
+    "target",
     "targetfile",
     "targetpath",
     "targeturi",
@@ -81,6 +82,10 @@ _SINGLE_PATH_KEY_NORMS = frozenset({
     "newfile",
     "olduri",
     "newuri",
+    "src",
+    "srcpath",
+    "srcfile",
+    "srcuri",
     "source",
     "sourcepath",
     "sourcefile",
@@ -91,8 +96,14 @@ _SINGLE_PATH_KEY_NORMS = frozenset({
     "destinationuri",
     "dest",
     "destpath",
+    "destfile",
+    "desturi",
     "dst",
     "dstpath",
+    "dstfile",
+    "dsturi",
+    "from",
+    "to",
     "frompath",
     "topath",
     "fromfile",
@@ -124,6 +135,78 @@ _NESTED_EDIT_LIST_KEY_NORMS = frozenset({
     "changes",
     "operations",
 })
+
+
+_TRACKED_TOOL_CALL_FIELDS = (
+    "toolCallId",
+    "kind",
+    "title",
+    "status",
+    "locations",
+    "rawInput",
+    "content",
+)
+_MAX_TRACKED_TOOL_CALLS = 1024
+
+
+def _resolve_win_agent_binary(exe: str, env: Mapping[str, str]) -> str:
+    """Resolve bare or extensionless Windows executable names against ``PATH`` + ``PATHEXT``.
+
+    Never searches the current working directory or relative PATH entries, so
+    ``.cmd``/``.bat`` shims (such as default ``agy`` -> ``agy.cmd``) are found
+    and wrapped by ``prepare_win_cmd_args`` before ``CreateProcessW``.
+    """
+    if not exe:
+        return exe
+    raw_pathext = env.get("PATHEXT") or os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    pathext = tuple(e.strip().lower() for e in raw_pathext.split(";") if e.strip()) or (
+        ".com",
+        ".exe",
+        ".bat",
+        ".cmd",
+    )
+    has_sep = ("\\" in exe) or ("/" in exe) or (len(exe) >= 2 and exe[1] == ":")
+    if has_sep:
+        lower = exe.lower()
+        if lower.endswith(pathext):
+            return exe
+        for ext in pathext:
+            cand = exe + ext
+            if os.path.isfile(cand):
+                return cand
+        return exe
+
+    env_path = env.get("PATH") or env.get("Path") or ""
+    exe_lower = exe.lower()
+    has_pathext = exe_lower.endswith(pathext)
+    wanted_lower = [exe_lower]
+    if not has_pathext:
+        wanted_lower.extend(exe_lower + ext for ext in pathext)
+    for raw_entry in env_path.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        is_abs = (
+            os.path.isabs(entry)
+            or (len(entry) >= 3 and entry[0].isalpha() and entry[1] == ":" and entry[2] in ("\\", "/"))
+            or entry.startswith("\\\\")
+        )
+        if not is_abs or not os.path.isdir(entry):
+            continue
+        dir_map: Optional[Dict[str, str]] = None
+        if os.name != "nt":
+            try:
+                dir_map = {fn.lower(): fn for fn in os.listdir(entry)}
+            except OSError:
+                continue
+        for target_l in wanted_lower:
+            actual = dir_map.get(target_l) if dir_map is not None else target_l
+            if not actual:
+                continue
+            cand = os.path.join(entry, actual)
+            if os.path.isfile(cand) and cand.lower().endswith(pathext):
+                return os.path.abspath(cand)
+    return exe
 
 
 def _can_use_win_jobs() -> bool:
@@ -191,22 +274,22 @@ def _build_agent_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return spawn_env
 
 
-def _redact_obj(obj: Any, exact_values: Optional[Sequence[Tuple[str, str]]] = None) -> Any:
-    return redact_value(obj, exact_values=exact_values, jsonl=True)
-
-
 def is_path_within_worktree(raw_path: Any, worktree: str) -> bool:
     """Return True iff *raw_path* resolves inside *worktree* (fail closed)."""
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or raw_path != raw_path.strip()
+        or "\x00" in raw_path
+    ):
         return False
     if not isinstance(worktree, str) or not worktree.strip() or "\x00" in worktree:
         return False
-    stripped = raw_path.lstrip()
-    if stripped.startswith("~"):
+    if raw_path.startswith("~"):
         return False
-    if _URI_SCHEME_RE.match(stripped) or stripped.lower().startswith("file:"):
+    if _URI_SCHEME_RE.match(raw_path) or raw_path.lower().startswith("file:"):
         return False
-    if _WIN_DRIVE_REL_RE.match(stripped):
+    if _WIN_DRIVE_REL_RE.match(raw_path):
         return False
     if (
         sys.platform == "win32"
@@ -267,11 +350,15 @@ def _extract_paths_from_dict(
         elif norm in _NESTED_EDIT_LIST_KEY_NORMS:
             if val is None:
                 continue
-            if isinstance(val, list):
-                for item in val:
-                    if isinstance(item, dict):
-                        if _extract_paths_from_dict(item, paths, require_path_key=False):
-                            malformed = True
+            if not isinstance(val, list):
+                malformed = True
+                continue
+            for item in val:
+                if isinstance(item, dict):
+                    if _extract_paths_from_dict(item, paths, require_path_key=False):
+                        malformed = True
+                else:
+                    malformed = True
     if require_path_key and not found_path_key:
         malformed = True
     return malformed
@@ -297,6 +384,25 @@ def _extract_tool_paths(tool_call: Dict[str, Any]) -> Tuple[List[str], bool]:
                 elif _extract_paths_from_dict(loc, paths, require_path_key=True):
                     malformed = True
 
+    if "content" in tool_call and tool_call["content"] is not None:
+        content = tool_call["content"]
+        if not isinstance(content, list):
+            malformed = True
+        else:
+            for item in content:
+                if not isinstance(item, dict):
+                    malformed = True
+                    continue
+                raw_type = item.get("type")
+                if not isinstance(raw_type, str) or not raw_type.strip():
+                    malformed = True
+                    continue
+                if raw_type.strip().lower() == "diff":
+                    if not isinstance(item.get("path"), str):
+                        malformed = True
+                    if _extract_paths_from_dict(item, paths, require_path_key=True):
+                        malformed = True
+
     if "rawInput" in tool_call and tool_call["rawInput"] is not None:
         raw_input = tool_call["rawInput"]
         if isinstance(raw_input, dict):
@@ -306,6 +412,35 @@ def _extract_tool_paths(tool_call: Dict[str, Any]) -> Tuple[List[str], bool]:
             malformed = True
 
     return paths, malformed
+
+
+def _merge_tool_call(
+    existing: Optional[Dict[str, Any]],
+    incoming: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge an ACP ``ToolCall`` / ``ToolCallUpdate`` onto prior tracked fields."""
+    merged: Dict[str, Any] = dict(existing) if existing is not None else {}
+    for field in _TRACKED_TOOL_CALL_FIELDS:
+        if field in incoming and incoming[field] is not None:
+            merged[field] = incoming[field]
+    return merged
+
+
+def _record_tool_call(
+    tracked: Dict[str, Dict[str, Any]],
+    update: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Track/merge ACP tool call metadata by ``toolCallId`` with bounded cache size."""
+    tc_id = update.get("toolCallId")
+    if not isinstance(tc_id, str) or not tc_id:
+        return None
+    merged = _merge_tool_call(tracked.get(tc_id), update)
+    if tc_id in tracked:
+        del tracked[tc_id]
+    tracked[tc_id] = merged
+    while len(tracked) > _MAX_TRACKED_TOOL_CALLS:
+        tracked.pop(next(iter(tracked)))
+    return merged
 
 
 def _pick_option_id(options: Any, preferred_kinds: Sequence[str]) -> Optional[str]:
@@ -322,7 +457,13 @@ def _pick_option_id(options: Any, preferred_kinds: Sequence[str]) -> Optional[st
     return None
 
 
-def decide_permission(profile: str, params: Any, worktree: str) -> Dict[str, Any]:
+def decide_permission(
+    profile: str,
+    params: Any,
+    worktree: str,
+    *,
+    tracked_tool_calls: Optional[Mapping[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Decide an ACP ``session/request_permission`` call under a Mesh profile.
 
     Fail closed on missing/unknown tool kinds, unknown profiles, out-of-worktree
@@ -331,6 +472,10 @@ def decide_permission(profile: str, params: Any, worktree: str) -> Dict[str, Any
     """
     tool_call = params.get("toolCall") if isinstance(params, dict) else None
     options = params.get("options") if isinstance(params, dict) else None
+    if isinstance(tool_call, dict) and tracked_tool_calls is not None:
+        tc_id = tool_call.get("toolCallId")
+        if isinstance(tc_id, str) and tc_id and tc_id in tracked_tool_calls:
+            tool_call = _merge_tool_call(tracked_tool_calls[tc_id], tool_call)
 
     raw_kind = tool_call.get("kind") if isinstance(tool_call, dict) else None
     kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else ""
@@ -590,6 +735,46 @@ def _stderr_drainer_thread(
         return
 
 
+def _wait_proc_exited_unreaped(
+    proc: subprocess.Popen[bytes],
+    timeout_s: float,
+) -> Optional[bool]:
+    """Wait up to *timeout_s* for *proc* to exit on POSIX without reaping it.
+
+    Returns ``True`` if *proc* has exited (still unreaped so ``proc.pid`` cannot be
+    reused), ``False`` if still running after *timeout_s*, or ``None`` if
+    ``os.waitid``/``WNOWAIT`` is unavailable or not applicable.
+    """
+    if (
+        not hasattr(os, "waitid")
+        or not hasattr(os, "P_PID")
+        or not hasattr(os, "WEXITED")
+        or not hasattr(os, "WNOWAIT")
+        or not hasattr(os, "WNOHANG")
+    ):
+        return None
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    delay = 0.002
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except InterruptedError:
+            continue
+        except (ChildProcessError, OSError, NotImplementedError):
+            return None
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2.0, 0.05)
+
+
 def _terminate_child(
     proc: subprocess.Popen[bytes],
     job: Any,
@@ -602,16 +787,16 @@ def _terminate_child(
             proc.stdin.close()
         except OSError:
             pass
-    if proc.poll() is not None:
-        return
-    if eof_grace_s > 0:
-        try:
-            proc.wait(timeout=eof_grace_s)
-            return
-        except subprocess.TimeoutExpired:
-            pass
 
     if sys.platform == "win32":
+        if proc.poll() is not None:
+            return
+        if eof_grace_s > 0:
+            try:
+                proc.wait(timeout=eof_grace_s)
+                return
+            except subprocess.TimeoutExpired:
+                pass
         try:
             if job is not None:
                 plat_proc.terminate_job(job, exit_code=137)
@@ -634,6 +819,46 @@ def _terminate_child(
             pass
         return
 
+    # POSIX: if proc was already reaped before _terminate_child ran, avoid PID-reuse races.
+    if proc.returncode is not None:
+        return
+
+    exited_unreaped = _wait_proc_exited_unreaped(proc, eof_grace_s)
+    if exited_unreaped is not None:
+        if not exited_unreaped:
+            # Child still running after eof_grace_s: send SIGTERM to its process group first.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            _wait_proc_exited_unreaped(proc, grace_s)
+        # Always SIGKILL the process group while proc is still unreaped (proc.pid pinned,
+        # no PID-reuse race) so surviving grandchildren cannot leak or hold pipes open.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    # Fallback if os.waitid(WNOWAIT) is unavailable.
+    if proc.poll() is not None:
+        return
+    if eof_grace_s > 0:
+        try:
+            proc.wait(timeout=eof_grace_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
@@ -716,18 +941,14 @@ def run_acp_session(
     collected_text_bytes = 0
     text_truncated = False
     usage_info: Optional[Dict[str, Any]] = None
+    tracked_tool_calls: Dict[str, Dict[str, Any]] = {}
     terminated_signal: List[int] = []
     cancel_event = threading.Event()
     stop_flag = threading.Event()
     stderr_buf = bytearray()
     stderr_lock = threading.Lock()
     cancel_ack = False
-    events_writer = _EventsWriter(
-        events_path,
-        max_bytes=max_events_bytes,
-        emit_stdout=emit_stdout,
-        exact_values=exact_values,
-    )
+    events_writer: Optional[_EventsWriter] = None
 
     proc: Optional[subprocess.Popen[bytes]] = None
     job: Any = None
@@ -753,6 +974,10 @@ def run_acp_session(
                 signal.signal(sig, _on_sig)
             except (ValueError, OSError):
                 pass
+
+    def _write_event(ev: Dict[str, Any]) -> None:
+        if events_writer is not None:
+            events_writer.write_event(ev)
 
     def _append_text(piece: str) -> None:
         nonlocal collected_text_bytes, text_truncated
@@ -783,12 +1008,14 @@ def run_acp_session(
         if method == "session/update":
             params = msg.get("params")
             if isinstance(params, dict):
-                events_writer.write_event({"event": "session_update", "params": params})
+                _write_event({"event": "session_update", "params": params})
                 update = params.get("update")
                 if isinstance(update, dict):
                     utype = update.get("sessionUpdate")
                     if utype == "agent_message_chunk":
                         _append_text(_extract_chunk_text(update))
+                    elif utype in ("tool_call", "tool_call_update"):
+                        _record_tool_call(tracked_tool_calls, update)
                     if isinstance(update.get("usage"), dict):
                         usage_info = dict(update["usage"])
                     elif utype == "usage_update":
@@ -800,12 +1027,18 @@ def run_acp_session(
         if method == "session/request_permission" and "id" in msg:
             req_id = msg["id"]
             params = msg.get("params")
-            decision = decide_permission(profile, params, cwd)
+            effective_params = params
+            if isinstance(params, dict) and isinstance(params.get("toolCall"), dict):
+                merged_tc = _record_tool_call(tracked_tool_calls, params["toolCall"])
+                if merged_tc is not None:
+                    effective_params = dict(params)
+                    effective_params["toolCall"] = merged_tc
+            decision = decide_permission(profile, effective_params, cwd)
             if decision["allowed"]:
                 result_doc["permission_allowed"] += 1
             else:
                 result_doc["permission_denied"] += 1
-            events_writer.write_event({
+            _write_event({
                 "event": "permission_decision",
                 "kind": decision["kind"],
                 "allowed": decision["allowed"],
@@ -821,7 +1054,7 @@ def run_acp_session(
 
         if isinstance(method, str) and "id" in msg:
             # Fail closed on any unsupported client-side method (fs/terminal are disabled).
-            events_writer.write_event({
+            _write_event({
                 "event": "unsupported_request",
                 "method": method,
             })
@@ -834,7 +1067,8 @@ def run_acp_session(
     def _is_matching_response(msg: Dict[str, Any], expected_id: int) -> bool:
         msg_id = msg.get("id")
         return (
-            not isinstance(msg_id, bool)
+            "method" not in msg
+            and not isinstance(msg_id, bool)
             and msg_id == expected_id
             and ("result" in msg or "error" in msg)
         )
@@ -864,7 +1098,7 @@ def run_acp_session(
                 return None, f"stdout read error during {phase}: {payload}", "io_error"
             if kind == "oversized_line":
                 result_doc["oversized_lines"] += 1
-                events_writer.write_event({"event": "oversized_line", "max_line_bytes": payload, "phase": phase})
+                _write_event({"event": "oversized_line", "max_line_bytes": payload, "phase": phase})
                 return None, f"agent stdout line exceeded {payload} bytes during {phase}", "oversized_output"
 
             raw_bytes: bytes = payload
@@ -875,11 +1109,11 @@ def run_acp_session(
                 msg = json.loads(line_str)
             except (ValueError, RecursionError):
                 result_doc["malformed_lines"] += 1
-                events_writer.write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
+                _write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
                 return None, f"malformed JSON from agent during {phase}", "malformed_json"
             if not isinstance(msg, dict):
                 result_doc["malformed_lines"] += 1
-                events_writer.write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
+                _write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
                 return None, f"non-object JSON frame from agent during {phase}", "malformed_json"
 
             # Response matching our outstanding request?
@@ -901,7 +1135,7 @@ def run_acp_session(
                 "method": "session/cancel",
                 "params": {"sessionId": session_id},
             })
-            events_writer.write_event({
+            _write_event({
                 "event": "session_cancel_sent",
                 "session_id": session_id,
                 "reason": reason,
@@ -924,7 +1158,7 @@ def run_acp_session(
                 return False
             if kind == "oversized_line":
                 result_doc["oversized_lines"] += 1
-                events_writer.write_event({"event": "oversized_line", "max_line_bytes": payload, "phase": "session/cancel"})
+                _write_event({"event": "oversized_line", "max_line_bytes": payload, "phase": "session/cancel"})
                 return False
 
             raw_bytes: bytes = payload
@@ -938,13 +1172,13 @@ def run_acp_session(
             if not isinstance(cmsg, dict):
                 return False
             if _is_matching_response(cmsg, prompt_req_id):
-                if isinstance(cmsg.get("result"), dict):
+                if cmsg.get("error") is None and isinstance(cmsg.get("result"), dict):
                     sr = cmsg["result"].get("stopReason")
                     if isinstance(sr, str):
                         result_doc["stop_reason"] = sr
                     if isinstance(cmsg["result"].get("usage"), dict):
                         usage_info = dict(cmsg["result"]["usage"])
-                    events_writer.write_event({
+                    _write_event({
                         "event": "prompt_finished",
                         "stop_reason": result_doc["stop_reason"],
                     })
@@ -955,7 +1189,7 @@ def run_acp_session(
                 _handle_incoming_message(cmsg)
             elif cmethod == "session/request_permission" and "id" in cmsg:
                 result_doc["permission_denied"] += 1
-                events_writer.write_event({
+                _write_event({
                     "event": "permission_decision",
                     "kind": "unknown",
                     "allowed": False,
@@ -982,6 +1216,12 @@ def run_acp_session(
 
     exit_code = 1
     try:
+        events_writer = _EventsWriter(
+            events_path,
+            max_bytes=max_events_bytes,
+            emit_stdout=emit_stdout,
+            exact_values=exact_values,
+        )
         spawn_env = _build_agent_env(env)
         argv_list = [str(a) for a in agent_argv]
         if not argv_list:
@@ -997,6 +1237,7 @@ def run_acp_session(
         }
         cmd_arg: Any = argv_list
         if sys.platform == "win32":
+            argv_list[0] = _resolve_win_agent_binary(argv_list[0], spawn_env)
             plat_pipe_pump._verify_win_cmd_target_exists(argv_list[0])
             cmd_arg = plat_pipe_pump.prepare_win_cmd_args(argv_list, env=spawn_env)
             if _can_use_win_jobs():
@@ -1048,7 +1289,7 @@ def run_acp_session(
             result_doc["error"] = err or "initialize failed"
             result_doc["error_kind"] = err_kind or "run_error"
             exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
-        elif "error" in resp:
+        elif resp.get("error") is not None:
             rpc_err = resp["error"]
             msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
             result_doc["error"] = f"initialize RPC error: {msg_txt}"
@@ -1087,7 +1328,7 @@ def run_acp_session(
                     result_doc["error"] = err or "session/new failed"
                     result_doc["error_kind"] = err_kind or "run_error"
                     exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
-                elif "error" in resp:
+                elif resp.get("error") is not None:
                     rpc_err = resp["error"]
                     msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
                     result_doc["error"] = f"session/new RPC error: {msg_txt}"
@@ -1102,7 +1343,7 @@ def run_acp_session(
                         exit_code = 1
                     else:
                         result_doc["session_id"] = session_id
-                        events_writer.write_event({"event": "session_created", "session_id": session_id})
+                        _write_event({"event": "session_created", "session_id": session_id})
 
                         # Optional model selection via advertised configOptions only
                         config_err = False
@@ -1132,7 +1373,7 @@ def run_acp_session(
                                     result_doc["error_kind"] = cfg_ek or "run_error"
                                     exit_code = 124 if cfg_ek == "timeout" else (143 if cfg_ek == "terminated" else 1)
                                     config_err = True
-                                elif "error" in cfg_resp:
+                                elif cfg_resp.get("error") is not None:
                                     rpc_err = cfg_resp["error"]
                                     msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
                                     result_doc["error"] = f"session/set_config_option RPC error: {msg_txt}"
@@ -1141,7 +1382,7 @@ def run_acp_session(
                                     config_err = True
                                 else:
                                     result_doc["model_applied"] = True
-                                    events_writer.write_event({
+                                    _write_event({
                                         "event": "model_configured",
                                         "config_id": cfg_id,
                                         "model": cfg_val,
@@ -1168,7 +1409,7 @@ def run_acp_session(
                                 exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
                                 if err_kind in ("timeout", "terminated"):
                                     cancel_ack = _cancel_active_prompt(session_id, req_id, err_kind)
-                            elif "error" in resp:
+                            elif resp.get("error") is not None:
                                 rpc_err = resp["error"]
                                 msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
                                 result_doc["error"] = f"session/prompt RPC error: {msg_txt}"
@@ -1180,86 +1421,94 @@ def run_acp_session(
                                 result_doc["stop_reason"] = stop_reason if isinstance(stop_reason, str) else None
                                 if isinstance(prompt_res.get("usage"), dict):
                                     usage_info = dict(prompt_res["usage"])
-                                events_writer.write_event({
+                                _write_event({
                                     "event": "prompt_finished",
                                     "stop_reason": result_doc["stop_reason"],
                                 })
                                 exit_code = 0 if result_doc["stop_reason"] == "end_turn" else 1
     except OSError as exc:
-        result_doc["error"] = f"spawn/io error: {type(exc).__name__}: {exc}"
-        result_doc["error_kind"] = "spawn_error"
-        exit_code = 127 if isinstance(exc, FileNotFoundError) else 1
+        if events_writer is None:
+            result_doc["error"] = f"events log error: {type(exc).__name__}: {exc}"
+            result_doc["error_kind"] = "io_error"
+            exit_code = 1
+        else:
+            result_doc["error"] = f"spawn/io error: {type(exc).__name__}: {exc}"
+            result_doc["error_kind"] = "spawn_error"
+            exit_code = 127 if isinstance(exc, FileNotFoundError) else 1
     except Exception as exc:
         result_doc["error"] = f"client error: {type(exc).__name__}: {exc}"
         result_doc["error_kind"] = "client_error"
         exit_code = 1
     finally:
-        stop_flag.set()
-        if proc is not None:
-            eof_grace = 0.0
-            if result_doc["error"] is None and result_doc["stop_reason"] == "end_turn":
-                eof_grace = 1.0
-            elif cancel_ack:
-                eof_grace = 0.5
-            _terminate_child(
-                proc,
-                job,
-                eof_grace_s=eof_grace,
-            )
-            result_doc["agent_exit_code"] = proc.returncode
-        if job is not None:
-            try:
-                job.close()
-            except Exception:
-                pass
-        if stderr_thread is not None:
-            stderr_thread.join(timeout=1.0)
-        if stdout_thread is not None:
-            stdout_thread.join(timeout=1.0)
-        if proc is not None:
-            for pipe, thread in ((proc.stdout, stdout_thread), (proc.stderr, stderr_thread)):
-                if pipe is not None and (thread is None or not thread.is_alive()):
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except (ValueError, OSError):
-                pass
+        try:
+            stop_flag.set()
+            if proc is not None:
+                eof_grace = 0.0
+                if result_doc["error"] is None and result_doc["stop_reason"] == "end_turn":
+                    eof_grace = 1.0
+                elif cancel_ack:
+                    eof_grace = 0.5
+                _terminate_child(
+                    proc,
+                    job,
+                    eof_grace_s=eof_grace,
+                )
+                result_doc["agent_exit_code"] = proc.returncode
+            if job is not None:
+                try:
+                    job.close()
+                except Exception:
+                    pass
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
+            if stdout_thread is not None:
+                stdout_thread.join(timeout=1.0)
+            if proc is not None:
+                for pipe, thread in ((proc.stdout, stdout_thread), (proc.stderr, stderr_thread)):
+                    if pipe is not None and (thread is None or not thread.is_alive()):
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
 
-        result_doc["final_text"] = redact(
-            "".join(collected_text_parts),
-            exact_values=exact_values,
-            jsonl=True,
-        )
-        result_doc["usage"] = (
-            redact_value(usage_info, exact_values=exact_values, jsonl=True)
-            if usage_info is not None
-            else None
-        )
-        result_doc["events_truncated"] = events_writer.truncated
-        result_doc["text_truncated"] = text_truncated
-        if result_doc["error"] is not None:
-            result_doc["error"] = redact(
-                str(result_doc["error"]),
+            result_doc["final_text"] = redact(
+                "".join(collected_text_parts),
                 exact_values=exact_values,
                 jsonl=True,
             )
-        with stderr_lock:
-            stderr_snapshot = bytes(stderr_buf)
-        if stderr_snapshot:
-            result_doc["stderr_tail"] = redact(
-                stderr_snapshot.decode("utf-8", errors="replace"),
-                exact_values=exact_values,
-                jsonl=True,
+            result_doc["usage"] = (
+                redact_value(usage_info, exact_values=exact_values, jsonl=True)
+                if usage_info is not None
+                else None
             )
-        safe_result_doc = redact_value(result_doc, exact_values=exact_values, jsonl=True)
-        result_doc.clear()
-        result_doc.update(safe_result_doc)
-        events_writer.close()
-        _atomic_write_json(result_path, result_doc)
+            result_doc["events_truncated"] = events_writer.truncated if events_writer is not None else False
+            result_doc["text_truncated"] = text_truncated
+            if result_doc["error"] is not None:
+                result_doc["error"] = redact(
+                    str(result_doc["error"]),
+                    exact_values=exact_values,
+                    jsonl=True,
+                )
+            with stderr_lock:
+                stderr_snapshot = bytes(stderr_buf)
+            if stderr_snapshot:
+                result_doc["stderr_tail"] = redact(
+                    stderr_snapshot.decode("utf-8", errors="replace"),
+                    exact_values=exact_values,
+                    jsonl=True,
+                )
+            safe_result_doc = redact_value(result_doc, exact_values=exact_values, jsonl=True)
+            result_doc.clear()
+            result_doc.update(safe_result_doc)
+            if events_writer is not None:
+                events_writer.close()
+            _atomic_write_json(result_path, result_doc)
+        finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
 
     return exit_code, result_doc
 

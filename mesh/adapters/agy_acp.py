@@ -58,6 +58,19 @@ def _has_acp_subcommand(help_text: str) -> bool:
     return bool(_ACP_SUBCMD_RE.search(help_text))
 
 
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    """Coerce *val* to a non-negative integer without ever raising."""
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val if val >= 0 else default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
 def _scan_events_fallback(
     events_path: str,
     max_text_bytes: int = DEFAULT_FALLBACK_MAX_TEXT_BYTES,
@@ -285,8 +298,8 @@ class AgyAcpAdapter(Adapter):
         usage_out: Dict[str, Any] = {
             "source": "result",
             "stop_reason": stop_reason,
-            "permission_allowed": int(doc.get("permission_allowed") or 0),
-            "permission_denied": int(doc.get("permission_denied") or 0),
+            "permission_allowed": _safe_nonneg_int(doc.get("permission_allowed"), 0),
+            "permission_denied": _safe_nonneg_int(doc.get("permission_denied"), 0),
             "events_truncated": bool(doc.get("events_truncated")),
             "text_truncated": bool(doc.get("text_truncated")),
         }
@@ -295,10 +308,12 @@ class AgyAcpAdapter(Adapter):
             for k, v in doc["usage"].items():
                 if isinstance(v, int) and not isinstance(v, bool) and k not in usage_out:
                     usage_out[k] = v
-        if doc.get("malformed_lines"):
-            usage_out["malformed_lines"] = int(doc["malformed_lines"])
-        if doc.get("oversized_lines"):
-            usage_out["oversized_lines"] = int(doc["oversized_lines"])
+        malformed_lines = _safe_nonneg_int(doc.get("malformed_lines"), 0)
+        if malformed_lines:
+            usage_out["malformed_lines"] = malformed_lines
+        oversized_lines = _safe_nonneg_int(doc.get("oversized_lines"), 0)
+        if oversized_lines:
+            usage_out["oversized_lines"] = oversized_lines
         if doc.get("model_requested") is not None:
             usage_out["model_requested"] = doc.get("model_requested")
             usage_out["model_applied"] = bool(doc.get("model_applied"))

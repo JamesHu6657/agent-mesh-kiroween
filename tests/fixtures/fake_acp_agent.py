@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -113,6 +114,27 @@ def main() -> int:
                 return 0
             if mode == "bool_id_then_ok":
                 _send({"jsonrpc": "2.0", "id": True, "result": {"protocolVersion": 999}})
+            if mode == "jsonrpc_edge":
+                # Agent->client request reusing req_id AND carrying a stray "result" key.
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "custom/ping",
+                    "params": {},
+                    "result": {"protocolVersion": 999},
+                })
+                ping_reply = _read_msg()
+                _trace({"ping_reply": ping_reply})
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": False},
+                    },
+                    "error": None,
+                })
+                continue
             proto_override = os.environ.get("FAKE_ACP_PROTO_VER")
             if proto_override == "__NON_DICT__":
                 _send({"jsonrpc": "2.0", "id": req_id, "result": ["not-an-object"]})
@@ -154,6 +176,9 @@ def main() -> int:
                         ],
                     }
                 ]
+            if mode == "jsonrpc_edge":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": res, "error": None})
+                continue
             _send({"jsonrpc": "2.0", "id": req_id, "result": res})
             continue
 
@@ -325,6 +350,174 @@ def main() -> int:
 
             if mode == "secret_redact":
                 _send_chunk(session_id, "token=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "jsonrpc_edge":
+                _send_chunk(session_id, "jsonrpc edge ok")
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"stopReason": stop_reason},
+                    "error": None,
+                })
+                continue
+
+            if mode == "grandchild_sigterm_ignore":
+                pid_file = os.environ.get("FAKE_ACP_GRANDCHILD_PID_FILE", "")
+                behavior = os.environ.get("FAKE_ACP_GRANDCHILD_BEHAVIOR", "exit_early")
+                gc_code = (
+                    "import os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    f"p = {pid_file!r}\n"
+                    "if p:\n"
+                    "    with open(p, 'w', encoding='utf-8') as f:\n"
+                    "        f.write(str(os.getpid()))\n"
+                    "        f.flush()\n"
+                    "time.sleep(30)\n"
+                )
+                # Inherit stdout/stderr so a leaked grandchild holds pipes open!
+                subprocess.Popen([sys.executable, "-c", gc_code])
+                # Wait briefly for grandchild to install SIG_IGN and write its PID file
+                if pid_file:
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and not os.path.exists(pid_file):
+                        time.sleep(0.01)
+                if behavior == "exit_early":
+                    _send_chunk(session_id, "grandchild spawned then child exits")
+                    _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                    return 0
+                _send_chunk(session_id, "grandchild spawned then child sleeps")
+                time.sleep(30)
+                return 0
+
+            if mode == "permission_via_update":
+                in_path = os.environ.get("FAKE_ACP_PERM_PATH", "sub/a.py")
+                out_path = os.environ.get("FAKE_ACP_OUTSIDE_PATH", "/etc/passwd")
+                opts = [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ]
+                outcomes_u: List[Dict[str, Any]] = []
+
+                # 1. read announced in tool_call, request_permission carries only toolCallId
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_ro", "kind": "read"},
+                    },
+                })
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_ro"},
+                        "options": opts,
+                    },
+                })
+                reply = _read_msg()
+                outcomes_u.append({"id": "tc_ro", "reply": reply.get("result") if isinstance(reply, dict) else None})
+
+                # 2. edit kind in tool_call, in-worktree diff in tool_call_update, null kind in request_permission
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_ed_ok", "kind": "edit"},
+                    },
+                })
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc_ed_ok",
+                            "content": [{"type": "diff", "path": in_path, "newText": "ok"}],
+                        },
+                    },
+                })
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_ed_ok", "kind": None},
+                        "options": opts,
+                    },
+                })
+                reply = _read_msg()
+                outcomes_u.append({"id": "tc_ed_ok", "reply": reply.get("result") if isinstance(reply, dict) else None})
+
+                # 3. edit with in-worktree locations + out-of-worktree content diff via tool_call_update
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc_ed_esc",
+                            "kind": "edit",
+                            "locations": [{"path": in_path}],
+                        },
+                    },
+                })
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc_ed_esc",
+                            "content": [{"type": "diff", "path": out_path, "newText": "bad"}],
+                        },
+                    },
+                })
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_ed_esc"},
+                        "options": opts,
+                    },
+                })
+                reply = _read_msg()
+                outcomes_u.append({"id": "tc_ed_esc", "reply": reply.get("result") if isinstance(reply, dict) else None})
+
+                # 4. unannounced toolCallId with no kind -> must fail closed
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_unknown"},
+                        "options": opts,
+                    },
+                })
+                reply = _read_msg()
+                outcomes_u.append({"id": "tc_unknown", "reply": reply.get("result") if isinstance(reply, dict) else None})
+
+                _send_chunk(session_id, json.dumps({"outcomes": outcomes_u}, sort_keys=True))
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
                 continue
 

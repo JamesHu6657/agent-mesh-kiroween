@@ -51,7 +51,7 @@ from mesh.desktop.state import DesktopStateStore
 from mesh.errors import MeshError
 from mesh.platform import _win32_cred as win_cred
 from mesh.platform import ipc as plat_ipc
-from mesh.platform.paths import same_path
+from mesh.platform.paths import norm_cmp, same_path
 
 
 def compute_setup_hint(
@@ -3023,7 +3023,16 @@ class DesktopBridge:
                     results.append(fut.result())
 
         eligible_leads = [item["id"] for item in results if item["can_lead_eligible"]]
-        installed_count = sum(1 for item in results if item["installed"] and item["implemented"])
+        seen_binaries = set()
+        installed_count = 0
+        for item in results:
+            if not (item["installed"] and item["implemented"]):
+                continue
+            bp = item.get("binary_path")
+            key = norm_cmp(os.path.realpath(bp)) if isinstance(bp, str) and bp else item["id"]
+            if key not in seen_binaries:
+                seen_binaries.add(key)
+                installed_count += 1
         self._log_desktop(
             "INFO",
             "CLI_SCAN",

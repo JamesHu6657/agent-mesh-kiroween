@@ -67,6 +67,7 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         *,
         locations: Optional[List[Dict[str, str]]] = None,
         raw_input: Optional[Dict[str, Any]] = None,
+        content: Optional[Any] = None,
         include_reject: bool = True,
     ) -> Dict[str, Any]:
         tc: Dict[str, Any] = {"toolCallId": "tc1", "title": "op"}
@@ -76,6 +77,8 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             tc["locations"] = locations
         if raw_input is not None:
             tc["rawInput"] = raw_input
+        if content is not None:
+            tc["content"] = content
         opts = [
             {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
             {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
@@ -232,10 +235,145 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             )
             self.assertFalse(d_bad["allowed"], f"malformed payload {bad_kwargs!r} must fail closed")
 
+    def test_edit_profile_blocks_content_diff_nested_edits_and_src_target_keys(self) -> None:
+        # Review2 P1-1: ACP toolCall.content diff blocks, nested edit containers, and from/to/src/target keys
+        in_file = os.path.join(self.worktree, "src", "ok.py")
+
+        # 1. content diff block pointing outside worktree alongside in-worktree locations -> DENIED
+        d_diff_esc = acp_client.decide_permission(
+            "edit",
+            self._params(
+                "edit",
+                locations=[{"path": in_file}],
+                content=[{"type": "diff", "path": self.outside, "oldText": "a", "newText": "b"}],
+            ),
+            self.worktree,
+        )
+        self.assertFalse(d_diff_esc["allowed"])
+
+        # content diff block inside worktree alone -> ALLOWED
+        d_diff_ok = acp_client.decide_permission(
+            "edit",
+            self._params(
+                "edit",
+                content=[{"type": "diff", "path": in_file, "newText": "ok"}],
+            ),
+            self.worktree,
+        )
+        self.assertTrue(d_diff_ok["allowed"])
+
+        # Valid non-diff content + in-worktree locations -> ALLOWED
+        d_nondiff_ok = acp_client.decide_permission(
+            "edit",
+            self._params(
+                "edit",
+                locations=[{"path": in_file}],
+                content=[
+                    {"type": "content", "content": {"type": "text", "text": "applied"}},
+                    {"type": "terminal", "terminalId": "t1"},
+                ],
+            ),
+            self.worktree,
+        )
+        self.assertTrue(d_nondiff_ok["allowed"])
+
+        # Malformed content (non-list, non-dict entry, missing type, diff missing/non-str path) -> DENIED
+        for bad_content in (
+            "not-a-list",
+            {"type": "diff", "path": in_file},
+            ["/etc/passwd"],
+            [{"path": in_file}],
+            [{"type": "diff", "newText": "x"}],
+            [{"type": "diff", "path": 123, "newText": "x"}],
+            [{"type": "diff", "path": None, "newText": "x"}],
+        ):
+            d_bad_c = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_file}], content=bad_content),
+                self.worktree,
+            )
+            self.assertFalse(d_bad_c["allowed"], f"malformed content {bad_content!r} must fail closed")
+
+        # 2. Nested edit containers (edits/changes/operations) fail closed on non-list and non-dict items
+        for bad_nested in (
+            {"changes": {self.outside: [{"newText": "x"}]}},
+            {"edits": [self.outside]},
+            {"operations": [123]},
+            {"edits": "not-a-list"},
+        ):
+            d_bad_n = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_file}], raw_input=bad_nested),
+                self.worktree,
+            )
+            self.assertFalse(d_bad_n["allowed"], f"malformed nested edit {bad_nested!r} must fail closed")
+
+        # Valid list of edit dicts inside worktree -> ALLOWED; with outside path -> DENIED
+        self.assertTrue(
+            acp_client.decide_permission(
+                "edit",
+                self._params("edit", raw_input={"edits": [{"path": in_file, "newText": "ok"}]}),
+                self.worktree,
+            )["allowed"]
+        )
+        self.assertFalse(
+            acp_client.decide_permission(
+                "edit",
+                self._params(
+                    "edit",
+                    locations=[{"path": in_file}],
+                    raw_input={"edits": [{"path": self.outside, "newText": "bad"}]},
+                ),
+                self.worktree,
+            )["allowed"]
+        )
+
+        # 3. Common source/target path keys (from, to, src, srcPath, srcFile, srcUri, target)
+        d_move_from_to = acp_client.decide_permission(
+            "edit",
+            self._params(
+                "move",
+                locations=[{"path": in_file}],
+                raw_input={"from": in_file, "to": self.outside},
+            ),
+            self.worktree,
+        )
+        self.assertFalse(d_move_from_to["allowed"])
+
+        for key in ("from", "to", "src", "srcPath", "srcFile", "srcUri", "target", "destFile", "dstFile"):
+            self.assertTrue(
+                acp_client.decide_permission(
+                    "edit",
+                    self._params("move", raw_input={key: in_file}),
+                    self.worktree,
+                )["allowed"],
+                f"{key} inside worktree should be allowed",
+            )
+            self.assertFalse(
+                acp_client.decide_permission(
+                    "edit",
+                    self._params("move", locations=[{"path": in_file}], raw_input={key: self.outside}),
+                    self.worktree,
+                )["allowed"],
+                f"{key} outside worktree must be denied",
+            )
+
     def test_path_containment_rejects_tilde_uri_drive_relative_and_symlinks(self) -> None:
         # Tilde paths (P2-3)
         for p in ("~", "~/.bashrc", "~root/.ssh/id_rsa", " ~/.bashrc"):
             self.assertFalse(acp_client.is_path_within_worktree(p, self.worktree), p)
+
+        # Leading/trailing whitespace bypasses (Review2 P2-1)
+        for p in (
+            " /etc/passwd",
+            " ../outside.txt",
+            "sub/a.py ",
+            "\tsub/a.py",
+            "sub/a.py\n",
+            " \\outside.txt",
+            " C:\\outside.txt",
+        ):
+            self.assertFalse(acp_client.is_path_within_worktree(p, self.worktree), repr(p))
 
         # URI schemes (P2-3)
         for p in (
@@ -257,15 +395,20 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             os.symlink(self.outside, link_path)
             self.assertFalse(acp_client.is_path_within_worktree(link_path, self.worktree))
 
-        # Windows root-relative path rejected when sys.platform == "win32"
+        # Windows root-relative & leading-whitespace paths rejected when sys.platform == "win32"
         with mock.patch.object(acp_client.sys, "platform", "win32"):
             self.assertFalse(acp_client.is_path_within_worktree("\\outside.txt", self.worktree))
             self.assertFalse(acp_client.is_path_within_worktree("/outside.txt", self.worktree))
+            self.assertFalse(acp_client.is_path_within_worktree(" \\outside.txt", self.worktree))
+            self.assertFalse(acp_client.is_path_within_worktree(" C:\\outside.txt", self.worktree))
 
         # Delegates to mesh.platform.paths.is_path_equal_or_parent
         with mock.patch("mesh.adapters.acp_client.plat_paths.is_path_equal_or_parent", return_value=False) as m_cmp:
             self.assertFalse(acp_client.is_path_within_worktree("sub/a.py", self.worktree))
             m_cmp.assert_called_once()
+
+        # Review2 P3-5: unused _redact_obj helper removed
+        self.assertFalse(hasattr(acp_client, "_redact_obj"))
 
     def test_find_model_config_option_continues_past_non_list_options(self) -> None:
         # P3-4: first matching model option has non-list options; second valid option must still be found
@@ -957,6 +1100,231 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         # Legitimate integer usage metrics remain intact
         self.assertEqual(doc_j["usage"]["inputTokens"], 5)
 
+    def test_tool_call_update_correlation_across_session_update_and_permission(self) -> None:
+        # Review2 P2-2: ToolCallUpdate metadata from session/update correlates with request_permission
+        in_file = os.path.join(self.ws, "src", "ok.py")
+        out_file = os.path.join(self.tmp, "outside.py")
+
+        # 1. Under edit profile: tc_ro (read) & tc_ed_ok (in-worktree diff) allowed;
+        # tc_ed_esc (outside diff) & tc_unknown (no prior metadata) denied.
+        rc_e, doc_e = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="correlate edit",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="edit",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "permission_via_update",
+                "FAKE_ACP_PERM_PATH": in_file,
+                "FAKE_ACP_OUTSIDE_PATH": out_file,
+            }),
+        )
+        self.assertEqual(rc_e, 0, doc_e)
+        self.assertEqual(doc_e["permission_allowed"], 2)
+        self.assertEqual(doc_e["permission_denied"], 2)
+        outcomes_e = {o["id"]: o["reply"]["outcome"] for o in json.loads(doc_e["final_text"])["outcomes"]}
+        self.assertEqual(outcomes_e["tc_ro"], {"outcome": "selected", "optionId": "allow-once"})
+        self.assertEqual(outcomes_e["tc_ed_ok"], {"outcome": "selected", "optionId": "allow-once"})
+        self.assertEqual(outcomes_e["tc_ed_esc"], {"outcome": "selected", "optionId": "reject-once"})
+        self.assertEqual(outcomes_e["tc_unknown"], {"outcome": "selected", "optionId": "reject-once"})
+
+        # 2. Under readonly profile: only tc_ro allowed; tc_ed_ok / tc_ed_esc / tc_unknown denied.
+        rc_r, doc_r = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="correlate readonly",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "permission_via_update",
+                "FAKE_ACP_PERM_PATH": in_file,
+                "FAKE_ACP_OUTSIDE_PATH": out_file,
+            }),
+        )
+        self.assertEqual(rc_r, 0, doc_r)
+        self.assertEqual(doc_r["permission_allowed"], 1)
+        self.assertEqual(doc_r["permission_denied"], 3)
+        outcomes_r = {o["id"]: o["reply"]["outcome"] for o in json.loads(doc_r["final_text"])["outcomes"]}
+        self.assertEqual(outcomes_r["tc_ro"], {"outcome": "selected", "optionId": "allow-once"})
+        self.assertEqual(outcomes_r["tc_ed_ok"], {"outcome": "selected", "optionId": "reject-once"})
+
+    def test_posix_terminate_child_kills_surviving_process_group_grandchildren(self) -> None:
+        # Review2 P2-3: POSIX _terminate_child must SIGKILL surviving PGID grandchildren while proc is unreaped
+        if sys.platform == "win32":
+            self.skipTest("POSIX process-group teardown test")
+
+        for behavior, expected_rc in (("exit_early", 0), ("timeout", 124)):
+            pid_file = os.path.join(self.tmp, f"gc_{behavior}.pid")
+            t0 = time.monotonic()
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text=f"grandchild {behavior}",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=0.5 if behavior == "timeout" else 5.0,
+                cancel_grace_s=0.1,
+                env=_base_env({
+                    "FAKE_ACP_MODE": "grandchild_sigterm_ignore",
+                    "FAKE_ACP_GRANDCHILD_PID_FILE": pid_file,
+                    "FAKE_ACP_GRANDCHILD_BEHAVIOR": behavior,
+                }),
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, expected_rc, (behavior, doc))
+            self.assertTrue(os.path.isfile(pid_file), f"grandchild pid file missing for {behavior}")
+            gpid = int(Path(pid_file).read_text(encoding="utf-8").strip())
+
+            # Wait briefly for init/subreaper to reap the SIGKILLed grandchild
+            dead = False
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                try:
+                    os.kill(gpid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                except PermissionError:
+                    dead = True
+                    break
+                time.sleep(0.02)
+            if not dead:
+                try:
+                    os.kill(gpid, signal.SIGKILL)
+                except OSError:
+                    pass
+            self.assertTrue(dead, f"grandchild PID {gpid} survived after {behavior}")
+            # Must not stall on both 1s reader-thread joins because pipes close once grandchild dies
+            self.assertLess(elapsed, 2.5, f"{behavior} stalled for {elapsed:.2f}s waiting on pipes")
+
+    def test_win32_bare_binary_resolves_cmd_via_pathext_and_wraps(self) -> None:
+        # Review2 P3-2: bare --binary agy resolves agy.cmd via PATH+PATHEXT and wraps in cmd.exe on Windows
+        bin_dir = os.path.join(self.tmp, "winbin")
+        os.makedirs(bin_dir, exist_ok=True)
+        cmd_shim = os.path.join(bin_dir, "fakeagy.cmd")
+        with open(cmd_shim, "w", encoding="utf-8") as f:
+            f.write("@echo off\r\n")
+
+        rel_dir = os.path.join(self.tmp, "relbin")
+        os.makedirs(rel_dir, exist_ok=True)
+        with open(os.path.join(rel_dir, "relonly.cmd"), "w", encoding="utf-8") as f:
+            f.write("@echo off\r\n")
+
+        win_env = {
+            "PATH": os.pathsep.join(["", ".", "relbin", bin_dir]),
+            "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        }
+        resolved = acp_client._resolve_win_agent_binary("fakeagy", win_env)
+        self.assertEqual(resolved, os.path.abspath(cmd_shim))
+        # Relative PATH entry must never be searched
+        self.assertEqual(acp_client._resolve_win_agent_binary("relonly", win_env), "relonly")
+
+        captured_cmd: List[Any] = []
+
+        def fake_popen(cmd_arg: Any, **_kw: Any) -> Any:
+            captured_cmd.append(cmd_arg)
+            raise FileNotFoundError("stop after capturing wrapped cmd")
+
+        with mock.patch.object(acp_client.sys, "platform", "win32"), \
+                mock.patch.object(acp_client, "_can_use_win_jobs", return_value=False), \
+                mock.patch("mesh.adapters.acp_client.plat_perms.fchmod_private"), \
+                mock.patch("mesh.adapters.acp_client.open_regular_nofollow", side_effect=lambda p, fl, mode=0o600, label="": os.open(p, fl, mode)), \
+                mock.patch("mesh.adapters.acp_client.subprocess.Popen", side_effect=fake_popen):
+            rc, _ = acp_client.run_acp_session(
+                agent_argv=["fakeagy", "acp"],
+                prompt_text="hi",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=2.0,
+                env=win_env,
+            )
+        self.assertEqual(rc, 127)
+        self.assertEqual(len(captured_cmd), 1)
+        self.assertIsInstance(captured_cmd[0], str)
+        self.assertIn("cmd.exe", captured_cmd[0].lower())
+        self.assertIn("fakeagy.cmd", captured_cmd[0].lower())
+        self.assertIn("acp", captured_cmd[0])
+
+    def test_signal_handlers_restored_after_atomic_write_json(self) -> None:
+        # Review2 P3-3: signal handlers must remain active until after acp-result.json is written
+        events_order: List[str] = []
+        orig_atomic = acp_client._atomic_write_json
+        orig_signal = signal.signal
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def tracked_atomic(path: str, doc: Dict[str, Any]) -> None:
+            events_order.append("atomic_write")
+            orig_atomic(path, doc)
+
+        def tracked_signal(sig: int, handler: Any) -> Any:
+            if sig == signal.SIGTERM and handler == orig_sigterm:
+                events_order.append("restore_sigterm")
+            return orig_signal(sig, handler)
+
+        with mock.patch("mesh.adapters.acp_client._atomic_write_json", side_effect=tracked_atomic), \
+                mock.patch.object(signal, "signal", side_effect=tracked_signal):
+            rc, _ = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="order check",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=5.0,
+                env=_base_env({"FAKE_ACP_MODE": "happy"}),
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("atomic_write", events_order)
+        self.assertIn("restore_sigterm", events_order)
+        self.assertLess(events_order.index("atomic_write"), events_order.index("restore_sigterm"))
+
+    def test_jsonrpc_error_null_and_method_collision_edge_cases(self) -> None:
+        # Review2 P3-4: "method" + same id + "result" is not a response; "error": null alongside "result" succeeds
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="edge",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=5.0,
+            env=_base_env({"FAKE_ACP_MODE": "jsonrpc_edge", "FAKE_ACP_TRACE": self.trace_path}),
+        )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(doc["stop_reason"], "end_turn")
+        self.assertEqual(doc["final_text"], "jsonrpc edge ok")
+        trace = self._read_trace()
+        ping_entries = [m for m in trace if "ping_reply" in m]
+        self.assertEqual(len(ping_entries), 1)
+        self.assertEqual(ping_entries[0]["ping_reply"]["error"]["code"], -32601)
+
+    def test_events_writer_symlink_returns_error_result_without_raising(self) -> None:
+        # Review2 P3-5: pre-planted symlink at acp-events.jsonl fails closed into acp-result.json
+        if sys.platform == "win32":
+            self.skipTest("POSIX symlink test")
+        target = os.path.join(self.tmp, "symlink_target.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("untouched")
+        events_path = os.path.join(self.run_dir, acp_client.ACP_EVENTS_FILENAME)
+        os.symlink(target, events_path)
+
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=5.0,
+            env=_base_env({"FAKE_ACP_MODE": "happy"}),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(doc["error_kind"], "io_error")
+        self.assertIsNotNone(doc["error"])
+        self.assertEqual(Path(target).read_text(encoding="utf-8"), "untouched")
+        self.assertTrue(os.path.isfile(os.path.join(self.run_dir, acp_client.ACP_RESULT_FILENAME)))
+
 
 class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
     """Tests for ``AgyAcpAdapter`` build/parse/probe, registry, and opt-in UI grouping."""
@@ -1126,6 +1494,31 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         self.assertTrue(fb_bounded["text_truncated"])
         self.assertLessEqual(len(fb_bounded["text"].encode("utf-8")), 128)
 
+        # 8. Review2 P3-1: non-numeric counters in acp-result.json must never raise
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "session_id": "sess_corrupt_cnt",
+                    "stop_reason": "end_turn",
+                    "final_text": "still parsed",
+                    "error": None,
+                    "permission_allowed": "not-an-int",
+                    "permission_denied": {"bad": 1},
+                    "malformed_lines": "NaN",
+                    "oversized_lines": ["oops"],
+                },
+                f,
+            )
+        r_corrupt = self.adapter.parse(self.run_dir)
+        self.assertIsNone(r_corrupt.vendor_exit_meaning)
+        self.assertEqual(r_corrupt.final_text, "still parsed")
+        assert r_corrupt.usage is not None
+        self.assertEqual(r_corrupt.usage["permission_allowed"], 0)
+        self.assertEqual(r_corrupt.usage["permission_denied"], 0)
+        self.assertNotIn("malformed_lines", r_corrupt.usage)
+        self.assertNotIn("oversized_lines", r_corrupt.usage)
+
     def test_probe_mocks_version_and_help_never_runs_acp(self) -> None:
         # Not installed
         with mock.patch.object(AgyAcpAdapter, "resolve_binary", return_value=None):
@@ -1186,7 +1579,7 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         self.addCleanup(bridge.close)
 
         def fake_resolve(ad_self: Any, binary_path: Optional[str] = None) -> Optional[str]:
-            if ad_self.id in ("claude", "agy-acp"):
+            if ad_self.id in ("claude", "agy", "agy-acp"):
                 return f"/fake/bin/{ad_self.binary_names[0]}"
             return None
 
@@ -1207,6 +1600,8 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         self.assertFalse(by_id["agy-acp"]["can_lead_eligible"])
         self.assertNotIn("agy-acp", res["data"]["eligible_leads"])
         self.assertIn("claude", res["data"]["eligible_leads"])
+        # Review2 P3-5: agy and agy-acp share /fake/bin/agy, so installed_count deduplicates them (claude + agy = 2)
+        self.assertEqual(res["data"]["installed_count"], 2)
 
 
 if __name__ == "__main__":
