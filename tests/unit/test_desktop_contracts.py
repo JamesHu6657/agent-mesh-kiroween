@@ -666,7 +666,7 @@ class TestDesktopUiPayloadContracts(unittest.TestCase):
         # 2. FALLBACK_SUPPORTED_PROFILES matches every adapter's supported_profiles in Python
         fallback_block = _extract_js_block(self.app_js, "const FALLBACK_SUPPORTED_PROFILES = {")
         for ad in list_adapters(testing_mode=True):
-            m = re.search(rf"\b{re.escape(ad.id)}\s*:\s*\[([^\]]*)\]", fallback_block)
+            m = re.search(rf"""(?:["']{re.escape(ad.id)}["']|\b{re.escape(ad.id)})\s*:\s*\[([^\]]*)\]""", fallback_block)
             self.assertIsNotNone(m, f"Missing adapter {ad.id!r} in FALLBACK_SUPPORTED_PROFILES")
             ui_profiles = re.findall(r'"([a-z_]+)"', m.group(1))
             self.assertEqual(ui_profiles, list(ad.supported_profiles), f"Profile mismatch for {ad.id}")

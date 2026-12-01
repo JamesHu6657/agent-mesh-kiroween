@@ -11,6 +11,7 @@ from mesh.adapters.base import (
 )
 from mesh.adapters.droid import DroidAdapter
 from mesh.adapters.agy import AgyAdapter
+from mesh.adapters.agy_acp import AgyAcpAdapter
 from mesh.adapters.kiro import KiroAdapter
 from mesh.adapters.vibe import VibeAdapter
 from mesh.adapters.codex import CodexAdapter
@@ -25,6 +26,7 @@ from mesh.adapters.fake import FakeAdapter
 ADAPTER_CLASSES: Dict[str, Type[Adapter]] = {
     "droid": DroidAdapter,
     "agy": AgyAdapter,
+    "agy-acp": AgyAcpAdapter,
     "kiro": KiroAdapter,
     "vibe": VibeAdapter,
     "codex": CodexAdapter,
@@ -46,6 +48,7 @@ STANDARD_ADAPTER_ORDER = [
     "devin",
     "hermes",
     "openclaw",
+    "agy-acp",
     "none",
 ]
 

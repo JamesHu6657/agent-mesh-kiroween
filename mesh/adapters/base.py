@@ -237,6 +237,7 @@ ADAPTER_ALLOWED_OPTIONS: Dict[str, frozenset] = {
     "codex": frozenset({"binary"}),
     "devin": frozenset({"binary"}),
     "agy": frozenset({"binary", "sandbox", "agent"}),
+    "agy-acp": frozenset({"binary"}),
     "kiro": frozenset({"binary", "agent"}),
     "vibe": frozenset({"binary", "trust_workdir", "max_turns", "max_price_usd", "max_tokens"}),
     "fake": frozenset({"binary", "resume_verified"}),

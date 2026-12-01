@@ -11,8 +11,8 @@ _DELIVERABLE_OPEN_RE = re.compile(r"```mesh-deliverable[ \t]*\r?\n")
 FALLBACK_SUMMARY_CHARS = 4000
 
 #: Adapters whose prompt never travels in argv: droid/vibe read prompt.md, claude/codex
-#: get it on stdin (full review r3 P2-2), devin via --prompt-file, so no argv limit applies.
-FILE_PROMPT_ADAPTERS = ("droid", "vibe", "claude", "codex", "devin")
+#: get it on stdin (full review r3 P2-2), devin/agy-acp via --prompt-file, so no argv limit applies.
+FILE_PROMPT_ADAPTERS = ("droid", "vibe", "claude", "codex", "devin", "agy-acp")
 
 
 def pointer_prompt(run_dir: str) -> str:

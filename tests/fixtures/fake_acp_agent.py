@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Fake ACP (Agent Client Protocol) JSON-RPC stdio agent for offline unit tests.
+
+Never touches real ``agy`` or any network/credentials. Behavior is driven by
+environment variables (all prefixed ``FAKE_ACP_``):
+
+- ``FAKE_ACP_MODE``:
+    - ``happy`` (default): streams text chunks + ``end_turn`` + usage
+    - ``permission``: sends ``session/request_permission`` for kinds in ``FAKE_ACP_PERM_KINDS``
+    - ``crash_init``: writes stderr and exits 2 on ``initialize``
+    - ``crash_prompt``: emits one chunk then exits 3 during ``session/prompt``
+    - ``malformed_init``: writes malformed JSON during ``initialize``
+    - ``malformed_json``: writes malformed JSON during ``session/prompt``
+    - ``timeout_init``: sleeps on ``initialize`` until killed
+    - ``timeout``: sleeps on ``session/prompt`` until killed
+    - ``oversized_chunks``: emits many text chunks then ``end_turn``
+    - ``oversized_line``: emits a single oversized stdout line
+    - ``rpc_error``: returns JSON-RPC error on ``session/prompt``
+    - ``unsupported_client_req``: sends ``fs/read_text_file`` to client then ``end_turn``
+    - ``secret_redact``: streams a fake API key string then ``end_turn``
+- ``FAKE_ACP_TRACE``: optional file path where received JSON-RPC messages are appended as JSONL.
+- ``FAKE_ACP_ADVERTISE_MODEL``: if ``"1"``, ``session/new`` returns ``configOptions`` with model choices.
+- ``FAKE_ACP_REJECT_MODEL``: if ``"1"``, ``session/set_config_option`` returns a JSON-RPC error.
+- ``FAKE_ACP_PERM_KINDS``: comma-separated tool kinds for ``permission`` mode (default ``"edit"``).
+- ``FAKE_ACP_PERM_PATH``: optional file path placed in ``toolCall.locations`` / ``rawInput``.
+- ``FAKE_ACP_NO_REJECT_OPT``: if ``"1"``, omit reject options from permission requests.
+- ``FAKE_ACP_CHUNK_COUNT`` / ``FAKE_ACP_CHUNK_SIZE``: sizing for ``oversized_chunks`` mode.
+- ``FAKE_ACP_OVERSIZED_BYTES``: byte length for ``oversized_line`` mode.
+- ``FAKE_ACP_STOP_REASON``: override ``stopReason`` (default ``"end_turn"``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+
+def _send(obj: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _trace(obj: Dict[str, Any]) -> None:
+    path = os.environ.get("FAKE_ACP_TRACE")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def _read_msg() -> Optional[Dict[str, Any]]:
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    line = line.strip()
+    if not line:
+        return None
+    msg = json.loads(line)
+    _trace(msg)
+    return msg
+
+
+def _send_chunk(session_id: str, text: str) -> None:
+    _send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+
+def main() -> int:
+    mode = os.environ.get("FAKE_ACP_MODE", "happy")
+    advertise_model = os.environ.get("FAKE_ACP_ADVERTISE_MODEL") == "1"
+    reject_model = os.environ.get("FAKE_ACP_REJECT_MODEL") == "1"
+    stop_reason = os.environ.get("FAKE_ACP_STOP_REASON", "end_turn")
+    session_id = os.environ.get("FAKE_ACP_SESSION_ID", "sess_fake_acp_1")
+    selected_model: Optional[str] = None
+    next_server_id = 100
+
+    while True:
+        msg = _read_msg()
+        if msg is None:
+            return 0
+
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if method == "initialize":
+            if mode == "crash_init":
+                sys.stderr.write("fake acp fatal init crash\n")
+                sys.stderr.flush()
+                return 2
+            if mode == "malformed_init":
+                sys.stdout.write("{not-valid-json-init\n")
+                sys.stdout.flush()
+                return 0
+            if mode == "timeout_init":
+                time.sleep(30)
+                return 0
+            _send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": False},
+                    "agentInfo": {"name": "fake-acp-agent", "version": "0.1.0"},
+                },
+            })
+            continue
+
+        if method == "session/new":
+            res: Dict[str, Any] = {"sessionId": session_id}
+            if advertise_model:
+                res["configOptions"] = [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-default",
+                        "options": [
+                            {"value": "gemini-default", "name": "Gemini Default"},
+                            {"value": "gemini-acp-pro", "name": "Gemini ACP Pro"},
+                        ],
+                    }
+                ]
+            _send({"jsonrpc": "2.0", "id": req_id, "result": res})
+            continue
+
+        if method == "session/set_config_option":
+            if reject_model:
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid model option"},
+                })
+            else:
+                selected_model = str(params.get("value") or "")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+            continue
+
+        if method == "session/prompt":
+            if mode == "crash_prompt":
+                _send_chunk(session_id, "partial before crash")
+                sys.stderr.write("fake acp crashed mid-turn\n")
+                sys.stderr.flush()
+                return 3
+
+            if mode == "malformed_json":
+                _send_chunk(session_id, "before garbage")
+                sys.stdout.write("<<<not json at all>>>\n")
+                sys.stdout.flush()
+                return 0
+
+            if mode == "timeout":
+                _send_chunk(session_id, "starting slow turn...")
+                time.sleep(30)
+                return 0
+
+            if mode == "oversized_line":
+                nbytes = int(os.environ.get("FAKE_ACP_OVERSIZED_BYTES", "4096"))
+                sys.stdout.write('{"jsonrpc":"2.0","pad":"' + ("A" * nbytes) + '"}\n')
+                sys.stdout.flush()
+                return 0
+
+            if mode == "oversized_chunks":
+                count = int(os.environ.get("FAKE_ACP_CHUNK_COUNT", "40"))
+                size = int(os.environ.get("FAKE_ACP_CHUNK_SIZE", "256"))
+                for i in range(count):
+                    _send_chunk(session_id, f"[{i:03d}]" + ("x" * size))
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"stopReason": stop_reason},
+                })
+                continue
+
+            if mode == "rpc_error":
+                err_msg = os.environ.get("FAKE_ACP_RPC_ERROR", "401 Unauthorized: token expired")
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": err_msg},
+                })
+                continue
+
+            if mode == "unsupported_client_req":
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "fs/read_text_file",
+                    "params": {"sessionId": session_id, "path": "/etc/passwd"},
+                })
+                reply = _read_msg()
+                _send_chunk(session_id, json.dumps({"unsupported_reply": reply}, sort_keys=True))
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "secret_redact":
+                _send_chunk(session_id, "token=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "permission":
+                raw_kinds = os.environ.get("FAKE_ACP_PERM_KINDS", "edit")
+                kinds = [k for k in raw_kinds.split(",")]
+                perm_path = os.environ.get("FAKE_ACP_PERM_PATH")
+                no_reject = os.environ.get("FAKE_ACP_NO_REJECT_OPT") == "1"
+                outcomes: List[Dict[str, Any]] = []
+                for idx, kind in enumerate(kinds):
+                    srv_id = next_server_id
+                    next_server_id += 1
+                    tool_call: Dict[str, Any] = {
+                        "toolCallId": f"tc_{idx}",
+                        "title": f"Tool {kind}",
+                    }
+                    if kind != "__OMIT__":
+                        tool_call["kind"] = kind
+                    if perm_path:
+                        tool_call["locations"] = [{"path": perm_path}]
+                    options: List[Dict[str, str]] = [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+                    ]
+                    if not no_reject:
+                        options.extend([
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                            {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+                        ])
+                    _send({
+                        "jsonrpc": "2.0",
+                        "id": srv_id,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": session_id,
+                            "toolCall": tool_call,
+                            "options": options,
+                        },
+                    })
+                    reply = _read_msg()
+                    outcomes.append({
+                        "kind": kind,
+                        "reply": reply.get("result") if isinstance(reply, dict) else None,
+                    })
+                _send_chunk(session_id, json.dumps({"outcomes": outcomes}, sort_keys=True))
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            # Default: happy path
+            prompt_blocks = params.get("prompt") if isinstance(params.get("prompt"), list) else []
+            prompt_txt = "".join(
+                b.get("text", "") for b in prompt_blocks if isinstance(b, dict) and b.get("type") == "text"
+            )
+            _send_chunk(session_id, "Hello ")
+            _send_chunk(session_id, f"from fake ACP! prompt={prompt_txt.strip()}")
+            if selected_model:
+                _send_chunk(session_id, f" model={selected_model}")
+            _send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": stop_reason,
+                    "usage": {"inputTokens": 12, "outputTokens": 7, "totalTokens": 19},
+                },
+            })
+            continue
+
+        # Unknown request
+        if req_id is not None:
+            _send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Unknown method {method}"},
+            })
+
+
+if __name__ == "__main__":
+    sys.exit(main())

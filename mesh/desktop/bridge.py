@@ -2872,6 +2872,7 @@ class DesktopBridge:
         # 2. Purely passive env-var & local config-dir existence checks for other CLIs (no login spawns)
         passive_rules: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
             "agy": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), ("~/.gemini/antigravity-cli", "~/.config/antigravity")),
+            "agy-acp": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), ("~/.gemini/antigravity-cli", "~/.config/antigravity")),
             "droid": (("FACTORY_API_KEY", "ANTHROPIC_API_KEY"), ("~/.factory/auth.json", "~/.factory/config.json")),
             "kiro": (("AWS_ACCESS_KEY_ID", "AWS_PROFILE", "KIRO_API_KEY"), ("~/.kiro", "~/.aws/sso/cache")),
             "vibe": (("MISTRAL_API_KEY",), ("~/.vibe/config.toml", "~/.vibe/.env")),
@@ -2921,6 +2922,7 @@ class DesktopBridge:
             "devin": 6,
             "hermes": 7,
             "openclaw": 8,
+            "agy-acp": 9,
         }
         vendor_adapters = [
             a for a in list_adapters(testing_mode=False) if getattr(a, "kind", "vendor") == "vendor"
@@ -2965,10 +2967,12 @@ class DesktopBridge:
                     "note": str(note) if note is not None else "",
                 }
 
+            opt_in_advanced = bool(getattr(adapter, "opt_in_advanced", False))
             can_lead_eligible = bool(
                 installed
                 and implemented
                 and held is None
+                and not opt_in_advanced
                 and ("readonly" in supported_profiles)
             )
             ineligible_reason: Optional[str] = None
@@ -2979,6 +2983,12 @@ class DesktopBridge:
                     lang,
                     f"当前处于 {held} 暂停状态且不支持只读 Lead 档位，不可作为 Lead",
                     f"Currently on {held} launch hold and does not support the readonly Lead profile",
+                )
+            elif opt_in_advanced:
+                ineligible_reason = _tr(
+                    lang,
+                    "该工具为高级可选 Adapter，不作为默认 Lead 推荐",
+                    "Opt-in advanced adapter; not recommended as the default Lead",
                 )
             elif "readonly" not in supported_profiles:
                 ineligible_reason = _tr(
