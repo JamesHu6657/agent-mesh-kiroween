@@ -217,6 +217,13 @@ def main() -> int:
                         ]
                     },
                 })
+            elif os.environ.get("FAKE_ACP_BAD_CFG_RESULT") == "1":
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": None,
+                    "error": None,
+                })
             else:
                 selected_model = str(params.get("value") or "")
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})

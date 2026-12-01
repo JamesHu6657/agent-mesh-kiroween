@@ -61,149 +61,60 @@ DEFAULT_MAX_STDERR_BYTES = 64 * 1024           # 64 KiB stderr capture cap
 _QUEUE_MAX_ITEMS = 256
 
 READ_ONLY_KINDS = frozenset({"read", "search", "think"})
-EDIT_KINDS = frozenset({"edit", "delete", "move"})
+EDIT_KINDS = frozenset({"edit"})
 EXEC_KINDS = frozenset({"execute"})
-UNRESTRICTED_KNOWN_KINDS = READ_ONLY_KINDS | EDIT_KINDS | EXEC_KINDS | frozenset({"fetch", "switch_mode", "other"})
+UNRESTRICTED_KNOWN_KINDS = (
+    READ_ONLY_KINDS
+    | EDIT_KINDS
+    | EXEC_KINDS
+    | frozenset({"delete", "move", "fetch", "switch_mode", "other"})
+)
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 
-_MOVE_SRC_KEY_NORMS = frozenset({
-    "oldpath",
-    "oldfile",
-    "oldfilename",
-    "olduri",
-    "oldname",
-    "oldlocation",
-    "origpath",
-    "originalpath",
-    "originalfile",
-    "currentpath",
-    "currentfile",
-    "src",
-    "srcpath",
-    "srcfile",
-    "srcuri",
-    "srcdir",
-    "srclocation",
-    "source",
-    "sourcepath",
-    "sourcefile",
-    "sourceuri",
-    "sourcedir",
-    "sourcelocation",
-    "sourcename",
-    "from",
-    "frompath",
-    "fromfile",
-    "fromuri",
-    "fromlocation",
-})
-_MOVE_DST_KEY_NORMS = frozenset({
-    "newpath",
-    "newfile",
-    "newfilename",
-    "newuri",
-    "newname",
-    "newlocation",
-    "dest",
-    "destpath",
-    "destfile",
-    "desturi",
-    "destdir",
-    "destlocation",
-    "destname",
-    "destination",
-    "destinationpath",
-    "destinationfile",
-    "destinationuri",
-    "destinationdir",
-    "destinationlocation",
-    "destinationname",
-    "dst",
-    "dstpath",
-    "dstfile",
-    "dsturi",
-    "dstdir",
-    "to",
-    "topath",
-    "tofile",
-    "touri",
-    "tolocation",
-    "target",
-    "targetpath",
-    "targetfile",
-    "targeturi",
-    "targetdir",
-    "targetname",
-    "renameto",
-    "moveto",
-})
-_CONTEXT_DIR_KEY_NORMS = frozenset({
-    "cwd",
-    "dir",
-    "dirpath",
-    "directory",
-    "directorypath",
-    "folder",
-    "folderpath",
-    "workdir",
-    "workingdir",
-    "workingdirectory",
-    "workingfolder",
-    "basedir",
-    "basedirectory",
-    "basefolder",
-    "basepath",
-    "rootdir",
-    "rootdirectory",
-    "rootfolder",
-    "rootpath",
-    "workspacedir",
-    "workspacedirectory",
-    "workspacefolder",
-    "workspacepath",
-    "workspaceroot",
-    "projectdir",
-    "projectdirectory",
-    "projectfolder",
-    "projectpath",
-    "projectroot",
-    "repodir",
-    "repodirectory",
-    "repofolder",
-    "repopath",
-    "reporoot",
-    "currentdir",
-    "currentdirectory",
-    "currentworkingdir",
-    "currentworkingdirectory",
-    "parentdir",
-    "parentdirectory",
-    "parentfolder",
-    "contextdir",
-    "contextdirectory",
-})
-_GENERIC_PATH_KEY_NORMS = frozenset({
+_PATH_KEY_SINGULAR_SUFFIXES = (
     "path",
-    "filepath",
     "file",
     "filename",
-    "absolutepath",
     "uri",
-    "fileuri",
-})
-_SINGLE_PATH_KEY_NORMS = _MOVE_SRC_KEY_NORMS | _MOVE_DST_KEY_NORMS | _GENERIC_PATH_KEY_NORMS
-_LIST_PATH_KEY_NORMS = frozenset({
+    "location",
+    "dir",
+    "directory",
+    "folder",
+)
+_PATH_KEY_PLURAL_SUFFIXES = (
     "paths",
     "files",
-    "filepaths",
-    "targetfiles",
-    "targetpaths",
+    "filenames",
     "uris",
-    "fileuris",
     "locations",
+    "dirs",
+    "directories",
+    "folders",
+)
+_PATH_KEY_EXACT_NORMS = frozenset({
+    "cwd",
+    "workspaceroot",
+    "projectroot",
+    "reporoot",
+    "src",
+    "source",
+    "from",
+    "dest",
+    "destination",
+    "dst",
+    "to",
+    "target",
+    "renameto",
+    "moveto",
+    "oldname",
+    "newname",
+    "sourcename",
+    "destname",
+    "destinationname",
+    "targetname",
 })
 _NESTED_EDIT_LIST_KEY_NORMS = frozenset({
     "edits",
@@ -212,8 +123,6 @@ _NESTED_EDIT_LIST_KEY_NORMS = frozenset({
     "moves",
     "renames",
 })
-_DYNAMIC_PATH_SUFFIXES = ("path", "file", "filename", "uri", "location")
-_DYNAMIC_DIR_SUFFIXES = ("dir", "directory", "folder")
 _BOOL_FLAG_PREFIXES = (
     "is",
     "has",
@@ -229,8 +138,7 @@ _BOOL_FLAG_PREFIXES = (
     "remove",
     "follow",
 )
-_SRC_KEY_PREFIXES = ("old", "src", "source", "from", "orig", "current")
-_DST_KEY_PREFIXES = ("new", "dest", "dst", "to", "target", "rename", "move")
+_MAX_RAW_INPUT_DEPTH = 16
 
 
 _TRACKED_TOOL_CALL_FIELDS = (
@@ -370,16 +278,9 @@ def _build_agent_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return spawn_env
 
 
-def is_path_within_worktree(
-    raw_path: Any,
-    worktree: str,
-    *,
-    base_dir: Optional[str] = None,
-) -> bool:
-    """Return True iff *raw_path* resolves inside *worktree* (fail closed).
-
-    When *base_dir* is provided, relative *raw_path* values are resolved against
-    *base_dir* (which itself must resolve inside *worktree*) rather than *worktree*.
+def is_path_within_worktree(raw_path: Any, worktree: str) -> bool:
+    """Return True iff *raw_path* is absolute or worktree-relative without ``..``
+    and resolves (including symlinks) inside *worktree* (fail closed).
     """
     if (
         not isinstance(raw_path, str)
@@ -402,406 +303,28 @@ def is_path_within_worktree(
         and not raw_path.startswith(("\\\\", "//"))
     ):
         return False
+    if plat_paths.has_traversal_segment(raw_path) or plat_paths.has_traversal_segment_win(raw_path):
+        return False
     try:
         ws_real = os.path.realpath(worktree)
-        if os.path.isabs(raw_path):
-            candidate = raw_path
-        elif base_dir is not None:
-            if not is_path_within_worktree(base_dir, worktree):
-                return False
-            base_candidate = base_dir if os.path.isabs(base_dir) else os.path.join(ws_real, base_dir)
-            base_real = os.path.realpath(base_candidate)
-            candidate = os.path.join(base_real, raw_path)
-        else:
-            candidate = os.path.join(ws_real, raw_path)
+        candidate = raw_path if os.path.isabs(raw_path) else os.path.join(ws_real, raw_path)
         return plat_paths.is_path_equal_or_parent(ws_real, candidate)
     except (ValueError, OSError):
         return False
 
 
-def _norm_key(key: str) -> str:
-    return key.lower().replace("_", "").replace("-", "")
-
-
-def _classify_path_key(norm: str, val: Any) -> Optional[str]:
-    """Classify a normalized dict key as ``'src'``, ``'dst'``, ``'generic'``, ``'context_dir'``, or ``None``."""
-    if norm in _CONTEXT_DIR_KEY_NORMS:
-        return "context_dir"
-    if norm in _MOVE_SRC_KEY_NORMS:
-        return "src"
-    if norm in _MOVE_DST_KEY_NORMS:
-        return "dst"
-    if norm in _GENERIC_PATH_KEY_NORMS:
-        return "generic"
-    # Only skip boolean-flag prefixes when the value is actually a bool (never skip string/non-bool paths).
-    if isinstance(val, bool) and norm.startswith(_BOOL_FLAG_PREFIXES):
-        return None
-    if norm.endswith(_DYNAMIC_PATH_SUFFIXES):
-        if norm.startswith(_SRC_KEY_PREFIXES):
-            return "src"
-        if norm.startswith(_DST_KEY_PREFIXES):
-            return "dst"
-        return "generic"
-    if norm.endswith(_DYNAMIC_DIR_SUFFIXES):
-        if norm.startswith(_SRC_KEY_PREFIXES):
-            return "src"
-        if norm.startswith(_DST_KEY_PREFIXES):
-            return "dst"
-        return "context_dir"
-    return None
-
-
-def _resolve_base_dirs(
-    raw_dir: str,
-    worktree: str,
-    parent_bases: Sequence[str],
-) -> Optional[Tuple[str, ...]]:
-    """Validate *raw_dir* against *worktree* and *parent_bases*; return canonical bases or None."""
-    if not is_path_within_worktree(raw_dir, worktree):
-        return None
-    ws_real = os.path.realpath(worktree)
-    if os.path.isabs(raw_dir):
-        return (os.path.realpath(raw_dir),)
-    resolved: List[str] = []
-    seen = set()
-    for base in (ws_real, *parent_bases):
-        if not is_path_within_worktree(raw_dir, worktree, base_dir=base):
-            return None
-        real = os.path.realpath(os.path.join(base, raw_dir))
-        if real not in seen:
-            seen.add(real)
-            resolved.append(real)
-    return tuple(resolved)
-
-
-def _is_entry_within_worktree(raw_path: str, worktree: str, bases: Sequence[str]) -> bool:
-    """Return True iff *raw_path* stays within *worktree* relative to both *worktree* and every base in *bases*."""
-    if not is_path_within_worktree(raw_path, worktree):
-        return False
-    if not os.path.isabs(raw_path):
-        for base in bases:
-            if not is_path_within_worktree(raw_path, worktree, base_dir=base):
-                return False
-    return True
-
-
-def _extract_paths_from_dict(
-    mapping: Dict[str, Any],
-    paths: List[Tuple[str, Tuple[str, ...]]],
-    *,
-    worktree: str,
-    parent_bases: Tuple[str, ...] = (),
-    require_path_key: bool = False,
-) -> Tuple[bool, bool, Tuple[str, ...]]:
-    """Append extracted ``(path, active_bases)`` target entries into *paths*.
-
-    Returns ``(malformed, outside_context, active_bases)``. Working-directory /
-    context keys are validated for worktree containment and used as relative-path
-    bases, but never satisfy target-path or ``require_path_key`` requirements.
-    """
-    malformed = False
-    outside_context = False
-    found_path_key = False
-
-    # Pass 1: collect and validate working-directory / directory context keys first
-    # so relative target paths in the same dict (regardless of key order) are resolved against them.
-    active_bases_list: List[str] = list(parent_bases)
-    seen_bases = set(parent_bases)
-    for key, val in mapping.items():
-        if not isinstance(key, str):
-            continue
-        norm = _norm_key(key)
-        if norm in _LIST_PATH_KEY_NORMS or norm in _NESTED_EDIT_LIST_KEY_NORMS:
-            continue
-        role = _classify_path_key(norm, val)
-        if role == "context_dir":
-            if val is None:
-                continue
-            if not isinstance(val, str):
-                malformed = True
-                continue
-            resolved = _resolve_base_dirs(val, worktree, parent_bases)
-            if resolved is None:
-                outside_context = True
-            else:
-                for b in resolved:
-                    if b not in seen_bases:
-                        seen_bases.add(b)
-                        active_bases_list.append(b)
-        elif role in ("src", "dst") and isinstance(val, str) and norm.endswith(_DYNAMIC_DIR_SUFFIXES):
-            resolved = _resolve_base_dirs(val, worktree, parent_bases)
-            if resolved is None:
-                outside_context = True
-            else:
-                for b in resolved:
-                    if b not in seen_bases:
-                        seen_bases.add(b)
-                        active_bases_list.append(b)
-
-    active_bases = tuple(active_bases_list)
-
-    # Pass 2: extract target path entries and recurse into lists / nested edit objects.
-    for key, val in mapping.items():
-        if not isinstance(key, str):
-            continue
-        norm = _norm_key(key)
-        if norm in _LIST_PATH_KEY_NORMS:
-            if val is None:
-                continue
-            if not isinstance(val, list):
-                malformed = True
-                continue
-            for item in val:
-                if isinstance(item, str):
-                    found_path_key = True
-                    paths.append((item, active_bases))
-                elif isinstance(item, dict):
-                    sub_mal, sub_out, _ = _extract_paths_from_dict(
-                        item,
-                        paths,
-                        worktree=worktree,
-                        parent_bases=active_bases,
-                        require_path_key=True,
-                    )
-                    if sub_mal:
-                        malformed = True
-                    else:
-                        found_path_key = True
-                    if sub_out:
-                        outside_context = True
-                else:
-                    malformed = True
-        elif norm in _NESTED_EDIT_LIST_KEY_NORMS:
-            if val is None:
-                continue
-            if not isinstance(val, list):
-                malformed = True
-                continue
-            for item in val:
-                if isinstance(item, dict):
-                    sub_mal, sub_out, _ = _extract_paths_from_dict(
-                        item,
-                        paths,
-                        worktree=worktree,
-                        parent_bases=active_bases,
-                        require_path_key=False,
-                    )
-                    if sub_mal:
-                        malformed = True
-                    if sub_out:
-                        outside_context = True
-                else:
-                    malformed = True
-        else:
-            role = _classify_path_key(norm, val)
-            if role is None or role == "context_dir":
-                continue
-            if val is None:
-                continue
-            if isinstance(val, str):
-                found_path_key = True
-                paths.append((val, active_bases))
-            else:
-                malformed = True
-
-    if require_path_key and not found_path_key:
-        malformed = True
-    return malformed, outside_context, active_bases
-
-
-def _resolve_worktree_path_key(raw_path: str, worktree: str) -> str:
+def _canonical_worktree_path(raw_path: str, worktree: str) -> str:
     ws_real = os.path.realpath(worktree)
     candidate = raw_path if os.path.isabs(raw_path) else os.path.join(ws_real, raw_path)
-    return os.path.normcase(os.path.realpath(candidate))
+    return plat_paths.norm_cmp(os.path.realpath(candidate))
 
 
-def _paths_have_distinct_endpoints(
-    raw_paths: Sequence[str],
-    worktree: str,
-    bases: Sequence[str] = (),
-) -> bool:
-    for base in (worktree, *bases):
-        distinct = {_resolve_worktree_path_key(p, base) for p in raw_paths}
-        if len(distinct) < 2:
-            return False
-    return True
-
-
-def _dict_has_move_endpoints(
-    mapping: Dict[str, Any],
-    worktree: str,
-    *,
-    parent_bases: Tuple[str, ...] = (),
-) -> Tuple[bool, bool]:
-    """Return ``(has_any_path, has_complete_move_endpoints)`` for a move/rename dict.
-
-    A move/rename call must expose both source and destination endpoints (never
-    approving on a single in-worktree endpoint or counting working-directory
-    context keys as a move endpoint).
+def _extract_structured_edit_paths(tool_call: Dict[str, Any]) -> Tuple[List[str], bool]:
+    """Extract affected paths from ACP structured fields (``locations[].path`` and
+    ``content[]`` items of type ``"diff"`` ``.path``).
     """
-    src_paths: List[str] = []
-    dst_paths: List[str] = []
-    generic_paths: List[str] = []
-    list_paths: List[str] = []
-    nested_has_any = False
-    nested_complete = True
-    nested_count = 0
-
-    active_bases_list: List[str] = list(parent_bases)
-    seen_bases = set(parent_bases)
-    for key, val in mapping.items():
-        if not isinstance(key, str) or not isinstance(val, str):
-            continue
-        norm = _norm_key(key)
-        if norm in _LIST_PATH_KEY_NORMS or norm in _NESTED_EDIT_LIST_KEY_NORMS:
-            continue
-        if _classify_path_key(norm, val) == "context_dir":
-            resolved = _resolve_base_dirs(val, worktree, parent_bases)
-            if resolved:
-                for b in resolved:
-                    if b not in seen_bases:
-                        seen_bases.add(b)
-                        active_bases_list.append(b)
-    active_bases = tuple(active_bases_list)
-
-    for key, val in mapping.items():
-        if not isinstance(key, str) or val is None:
-            continue
-        norm = _norm_key(key)
-        if norm in _LIST_PATH_KEY_NORMS:
-            if isinstance(val, list):
-                for item in val:
-                    if isinstance(item, str):
-                        list_paths.append(item)
-                    elif isinstance(item, dict):
-                        tmp_entries: List[Tuple[str, Tuple[str, ...]]] = []
-                        _extract_paths_from_dict(
-                            item,
-                            tmp_entries,
-                            worktree=worktree,
-                            parent_bases=active_bases,
-                            require_path_key=False,
-                        )
-                        list_paths.extend(p for p, _ in tmp_entries)
-        elif norm in _NESTED_EDIT_LIST_KEY_NORMS:
-            if isinstance(val, list):
-                for item in val:
-                    if isinstance(item, dict):
-                        nested_count += 1
-                        item_any, item_ok = _dict_has_move_endpoints(
-                            item,
-                            worktree,
-                            parent_bases=active_bases,
-                        )
-                        if item_any:
-                            nested_has_any = True
-                        if not item_ok:
-                            nested_complete = False
-        else:
-            role = _classify_path_key(norm, val)
-            if role == "src" and isinstance(val, str):
-                src_paths.append(val)
-            elif role == "dst" and isinstance(val, str):
-                dst_paths.append(val)
-            elif role == "generic" and isinstance(val, str):
-                generic_paths.append(val)
-
-    has_any = bool(src_paths or dst_paths or generic_paths or list_paths or nested_has_any)
-    if nested_count > 0 and not nested_complete:
-        return has_any, False
-
-    if src_paths and dst_paths:
-        return has_any, True
-    if src_paths and generic_paths:
-        return has_any, True
-    if generic_paths and dst_paths:
-        return has_any, True
-    if list_paths and not src_paths and not dst_paths and not generic_paths:
-        return has_any, _paths_have_distinct_endpoints(list_paths, worktree, active_bases)
-    if nested_count > 0 and nested_complete and not src_paths and not dst_paths and not generic_paths:
-        return has_any, True
-    return has_any, False
-
-
-def _move_endpoints_complete(tool_call: Dict[str, Any], worktree: str) -> bool:
-    """Return True iff a ``move`` tool call specifies both source and destination endpoints."""
-    raw_input = tool_call.get("rawInput")
-    raw_bases: Tuple[str, ...] = ()
-    if isinstance(raw_input, dict):
-        raw_has_any, raw_complete = _dict_has_move_endpoints(raw_input, worktree)
-        if raw_has_any:
-            return raw_complete
-        tmp_raw: List[Tuple[str, Tuple[str, ...]]] = []
-        _, _, raw_bases = _extract_paths_from_dict(
-            raw_input,
-            tmp_raw,
-            worktree=worktree,
-            require_path_key=False,
-        )
-
-    # No target path fields in rawInput: require at least 2 distinct endpoints in locations/content diffs
-    fallback_entries: List[Tuple[str, Tuple[str, ...]]] = []
-    locations = tool_call.get("locations")
-    if isinstance(locations, list):
-        for loc in locations:
-            if isinstance(loc, dict):
-                _extract_paths_from_dict(
-                    loc,
-                    fallback_entries,
-                    worktree=worktree,
-                    parent_bases=raw_bases,
-                    require_path_key=False,
-                )
-    content = tool_call.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict):
-                raw_type = item.get("type")
-                if isinstance(raw_type, str) and raw_type.strip().lower() == "diff":
-                    _extract_paths_from_dict(
-                        item,
-                        fallback_entries,
-                        worktree=worktree,
-                        parent_bases=raw_bases,
-                        require_path_key=False,
-                    )
-    return _paths_have_distinct_endpoints([p for p, _ in fallback_entries], worktree, raw_bases)
-
-
-def _extract_tool_paths(
-    tool_call: Dict[str, Any],
-    worktree: str,
-) -> Tuple[List[Tuple[str, Tuple[str, ...]]], bool, bool]:
-    """Extract candidate target paths and working-directory context from ACP ``toolCall``.
-
-    Returns ``(path_entries, malformed, outside_context)`` where ``path_entries``
-    is a list of ``(raw_path, active_base_dirs)``, ``malformed`` is True if any
-    recognized path or working-directory field has a non-string/unparseable
-    structure, and ``outside_context`` is True if any working-directory key
-    escapes *worktree*.
-    """
-    paths: List[Tuple[str, Tuple[str, ...]]] = []
+    paths: List[str] = []
     malformed = False
-    outside_context = False
-    raw_bases: Tuple[str, ...] = ()
-
-    # Extract rawInput first so any working-directory context (cwd/workdir/baseDir/...)
-    # also scopes relative paths appearing in locations and content diff blocks.
-    if "rawInput" in tool_call and tool_call["rawInput"] is not None:
-        raw_input = tool_call["rawInput"]
-        if isinstance(raw_input, dict):
-            r_mal, r_out, raw_bases = _extract_paths_from_dict(
-                raw_input,
-                paths,
-                worktree=worktree,
-                require_path_key=False,
-            )
-            if r_mal:
-                malformed = True
-            if r_out:
-                outside_context = True
-        else:
-            malformed = True
 
     if "locations" in tool_call and tool_call["locations"] is not None:
         locations = tool_call["locations"]
@@ -809,20 +332,10 @@ def _extract_tool_paths(
             malformed = True
         else:
             for loc in locations:
-                if not isinstance(loc, dict):
+                if not isinstance(loc, dict) or not isinstance(loc.get("path"), str):
                     malformed = True
                 else:
-                    l_mal, l_out, _ = _extract_paths_from_dict(
-                        loc,
-                        paths,
-                        worktree=worktree,
-                        parent_bases=raw_bases,
-                        require_path_key=True,
-                    )
-                    if l_mal:
-                        malformed = True
-                    if l_out:
-                        outside_context = True
+                    paths.append(loc["path"])
 
     if "content" in tool_call and tool_call["content"] is not None:
         content = tool_call["content"]
@@ -840,19 +353,136 @@ def _extract_tool_paths(
                 if raw_type.strip().lower() == "diff":
                     if not isinstance(item.get("path"), str):
                         malformed = True
-                    c_mal, c_out, _ = _extract_paths_from_dict(
-                        item,
-                        paths,
-                        worktree=worktree,
-                        parent_bases=raw_bases,
-                        require_path_key=True,
-                    )
-                    if c_mal:
-                        malformed = True
-                    if c_out:
-                        outside_context = True
+                    else:
+                        paths.append(item["path"])
 
-    return paths, malformed, outside_context
+    return paths, malformed
+
+
+def _norm_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+def _is_plural_path_key(norm: str, val: Any) -> bool:
+    if isinstance(val, bool) and norm.startswith(_BOOL_FLAG_PREFIXES):
+        return False
+    return norm.endswith(_PATH_KEY_PLURAL_SUFFIXES)
+
+
+def _is_singular_path_key(norm: str, val: Any) -> bool:
+    if norm in _PATH_KEY_EXACT_NORMS:
+        return True
+    if isinstance(val, bool) and norm.startswith(_BOOL_FLAG_PREFIXES):
+        return False
+    return norm.endswith(_PATH_KEY_SINGULAR_SUFFIXES)
+
+
+def _path_in_allowed(raw_path: Any, worktree: str, allowed_canonical: frozenset[str]) -> bool:
+    if not is_path_within_worktree(raw_path, worktree):
+        return False
+    try:
+        return _canonical_worktree_path(raw_path, worktree) in allowed_canonical
+    except (ValueError, OSError):
+        return False
+
+
+def _raw_input_list_consistent(
+    items: List[Any],
+    worktree: str,
+    allowed_canonical: frozenset[str],
+    *,
+    depth: int,
+) -> bool:
+    if depth > _MAX_RAW_INPUT_DEPTH:
+        return False
+    for item in items:
+        if isinstance(item, dict):
+            if not _raw_input_dict_consistent(item, worktree, allowed_canonical, depth=depth + 1):
+                return False
+        elif isinstance(item, list):
+            if not _raw_input_list_consistent(item, worktree, allowed_canonical, depth=depth + 1):
+                return False
+    return True
+
+
+def _raw_input_dict_consistent(
+    mapping: Dict[str, Any],
+    worktree: str,
+    allowed_canonical: frozenset[str],
+    *,
+    require_path: bool = False,
+    depth: int = 0,
+) -> bool:
+    """Return True iff every path-like key in *mapping* matches one of *allowed_canonical*."""
+    if depth > _MAX_RAW_INPUT_DEPTH:
+        return False
+    found_path = False
+    for key, val in mapping.items():
+        if not isinstance(key, str):
+            return False
+        norm = _norm_key(key)
+        if norm in _NESTED_EDIT_LIST_KEY_NORMS:
+            if val is None:
+                continue
+            if not isinstance(val, list):
+                return False
+            for item in val:
+                if not isinstance(item, dict):
+                    return False
+                if not _raw_input_dict_consistent(item, worktree, allowed_canonical, depth=depth + 1):
+                    return False
+        elif _is_plural_path_key(norm, val):
+            if val is None:
+                continue
+            if not isinstance(val, list):
+                return False
+            for item in val:
+                if isinstance(item, str):
+                    if not _path_in_allowed(item, worktree, allowed_canonical):
+                        return False
+                    found_path = True
+                elif isinstance(item, dict):
+                    if not _raw_input_dict_consistent(
+                        item,
+                        worktree,
+                        allowed_canonical,
+                        require_path=True,
+                        depth=depth + 1,
+                    ):
+                        return False
+                    found_path = True
+                else:
+                    return False
+        elif _is_singular_path_key(norm, val):
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                return False
+            if not _path_in_allowed(val, worktree, allowed_canonical):
+                return False
+            found_path = True
+        elif isinstance(val, dict):
+            if not _raw_input_dict_consistent(val, worktree, allowed_canonical, depth=depth + 1):
+                return False
+        elif isinstance(val, list):
+            if not _raw_input_list_consistent(val, worktree, allowed_canonical, depth=depth + 1):
+                return False
+    if require_path and not found_path:
+        return False
+    return True
+
+
+def _raw_input_consistent(
+    tool_call: Dict[str, Any],
+    worktree: str,
+    allowed_canonical: frozenset[str],
+) -> bool:
+    if "rawInput" not in tool_call or tool_call["rawInput"] is None:
+        return True
+    raw_input = tool_call["rawInput"]
+    if not isinstance(raw_input, dict):
+        return False
+    return _raw_input_dict_consistent(raw_input, worktree, allowed_canonical)
 
 
 def _merge_tool_call(
@@ -939,28 +569,26 @@ def decide_permission(
             want_allow = True
             reason = f"edit allows '{kind}'"
         elif kind in EDIT_KINDS:
-            path_entries, malformed_paths, outside_context = _extract_tool_paths(tool_call, worktree)
+            structured_paths, malformed_paths = _extract_structured_edit_paths(tool_call)
             if malformed_paths:
                 want_allow = False
-                reason = "malformed edit target path (fail closed)"
-            elif outside_context:
+                reason = "malformed edit structured target path (fail closed)"
+            elif not structured_paths:
                 want_allow = False
-                reason = "edit working directory outside worktree"
-            elif not path_entries:
+                reason = f"edit '{kind}' missing structured target paths (fail closed)"
+            elif any(not is_path_within_worktree(p, worktree) for p in structured_paths):
                 want_allow = False
-                reason = f"edit '{kind}' missing target paths (fail closed)"
+                reason = "edit target outside worktree"
             else:
-                outside = [
-                    raw_p
-                    for raw_p, bases in path_entries
-                    if not _is_entry_within_worktree(raw_p, worktree, bases)
-                ]
-                if outside:
+                try:
+                    allowed_canonical = frozenset(
+                        _canonical_worktree_path(p, worktree) for p in structured_paths
+                    )
+                except (ValueError, OSError):
+                    allowed_canonical = frozenset()
+                if not allowed_canonical or not _raw_input_consistent(tool_call, worktree, allowed_canonical):
                     want_allow = False
-                    reason = "edit target outside worktree"
-                elif kind == "move" and not _move_endpoints_complete(tool_call, worktree):
-                    want_allow = False
-                    reason = "move missing source or destination endpoint (fail closed)"
+                    reason = "edit rawInput path mismatch (fail closed)"
                 else:
                     want_allow = True
                     reason = f"edit allows '{kind}' within worktree"
@@ -1128,7 +756,7 @@ class _EventsWriter:
             return
         safe_event = redact_value(event, exact_values=self.exact_values, jsonl=True)
         line = (_json_dumps_safe(safe_event, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        if self.written + len(line) > self.max_bytes:
+        if self.truncated or self.written + len(line) > self.max_bytes:
             if not self.truncated:
                 self.truncated = True
                 marker = (
@@ -1472,6 +1100,7 @@ def run_acp_session(
     stdout_thread: Optional[threading.Thread] = None
     stderr_thread: Optional[threading.Thread] = None
     stdin_writer_thread: Optional[threading.Thread] = None
+    stdin_stalled = False
     out_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=_QUEUE_MAX_ITEMS)
 
     prev_handlers: Dict[int, Any] = {}
@@ -1557,6 +1186,9 @@ def run_acp_session(
         respect_signals: bool,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Write *payload* to POSIX pipe *fd* without blocking past *deadline* or signals."""
+        nonlocal stdin_stalled
+        if stdin_stalled:
+            return f"stdin stalled writing {phase}", "agent_exit"
         was_blocking: Optional[bool] = None
         if hasattr(os, "get_blocking") and hasattr(os, "set_blocking"):
             try:
@@ -1572,9 +1204,11 @@ def run_acp_session(
             view = memoryview(payload)
             while view:
                 if respect_signals and (stop_flag.is_set() or terminated_signal):
+                    stdin_stalled = True
                     return "terminated", "terminated"
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    stdin_stalled = True
                     return f"timeout during {phase} after {phase_timeout_s:.1f}s", "timeout"
                 try:
                     ready = sel.select(timeout=min(0.05, remaining))
@@ -1583,14 +1217,17 @@ def run_acp_session(
                 if not ready:
                     continue
                 if respect_signals and (stop_flag.is_set() or terminated_signal):
+                    stdin_stalled = True
                     return "terminated", "terminated"
                 try:
                     n = os.write(fd, view)
                 except (BlockingIOError, InterruptedError):
                     continue
                 except OSError as exc:
+                    stdin_stalled = True
                     return f"broken pipe writing {phase}: {exc}", "agent_exit"
                 if n <= 0:
+                    stdin_stalled = True
                     return f"broken pipe writing {phase}", "agent_exit"
                 view = view[n:]
             return None, None
@@ -1615,7 +1252,10 @@ def run_acp_session(
         respect_signals: bool,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Write *payload* to Windows pipe *fd* on a daemon thread bounded by *deadline*."""
-        nonlocal stdin_writer_thread
+        nonlocal stdin_writer_thread, stdin_stalled
+        if stdin_stalled or (stdin_writer_thread is not None and stdin_writer_thread.is_alive()):
+            stdin_stalled = True
+            return f"stdin stalled writing {phase}", "agent_exit"
         done = threading.Event()
         err_holder: List[OSError] = []
 
@@ -1637,15 +1277,20 @@ def run_acp_session(
         t.start()
         while not done.is_set():
             if respect_signals and (stop_flag.is_set() or terminated_signal):
+                stdin_stalled = True
                 return "terminated", "terminated"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                stdin_stalled = True
                 return f"timeout during {phase} after {phase_timeout_s:.1f}s", "timeout"
             done.wait(timeout=min(0.05, remaining))
         t.join(timeout=1.0)
         if not t.is_alive():
             stdin_writer_thread = None
+        else:
+            stdin_stalled = True
         if err_holder:
+            stdin_stalled = True
             return f"broken pipe writing {phase}: {err_holder[0]}", "agent_exit"
         return None, None
 
@@ -1657,7 +1302,12 @@ def run_acp_session(
         phase_timeout_s: float = timeout_s,
         respect_signals: bool = True,
     ) -> Tuple[Optional[str], Optional[str]]:
+        nonlocal stdin_stalled
+        if stdin_stalled or (stdin_writer_thread is not None and stdin_writer_thread.is_alive()):
+            stdin_stalled = True
+            return f"stdin stalled writing {phase}", "agent_exit"
         if proc is None or proc.stdin is None:
+            stdin_stalled = True
             return f"broken pipe writing {phase}", "agent_exit"
         payload = (_json_dumps_safe(msg, separators=(",", ":")) + "\n").encode("utf-8", errors="backslashreplace")
         if deadline is not None:
@@ -1689,6 +1339,7 @@ def run_acp_session(
             proc.stdin.flush()
             return None, None
         except OSError as exc:
+            stdin_stalled = True
             return f"broken pipe writing {phase}: {exc}", "agent_exit"
 
     def _handle_incoming_message(
@@ -1893,6 +1544,8 @@ def run_acp_session(
     def _cancel_active_prompt(session_id: str, prompt_req_id: int, reason: str) -> bool:
         """Best-effort send ACP ``session/cancel`` and wait up to ``cancel_grace_s`` for reply."""
         nonlocal usage_info
+        if stdin_stalled:
+            return False
         grace_deadline = time.monotonic() + cancel_grace_s
         send_deadline = max(grace_deadline, time.monotonic() + 0.25)
         send_err, _ = _send_json(
@@ -2214,12 +1867,16 @@ def run_acp_session(
                                     })
                                     exit_code = 1
                                     config_err = True
-                                else:
-                                    cfg_res = (
-                                        cfg_resp.get("result")
-                                        if isinstance(cfg_resp.get("result"), dict)
-                                        else {}
+                                elif not isinstance(cfg_resp.get("result"), dict):
+                                    err_msg = (
+                                        f"session/set_config_option returned invalid result for model {model!r}"
                                     )
+                                    result_doc["error"] = err_msg
+                                    result_doc["error_kind"] = "protocol_error"
+                                    exit_code = 1
+                                    config_err = True
+                                else:
+                                    cfg_res = cfg_resp["result"]
                                     returned_opts = cfg_res.get("configOptions")
                                     mismatched_cur: Optional[str] = None
                                     if isinstance(returned_opts, list):
@@ -2282,7 +1939,7 @@ def run_acp_session(
                                     result_doc["error"] = err or "session/prompt failed"
                                     result_doc["error_kind"] = err_kind or "run_error"
                                     exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
-                                    if err_kind in ("timeout", "terminated"):
+                                    if err_kind in ("timeout", "terminated") and not stdin_stalled:
                                         cancel_ack = _cancel_active_prompt(session_id, req_id, err_kind)
                                 elif resp.get("error") is not None:
                                     rpc_err = resp["error"]

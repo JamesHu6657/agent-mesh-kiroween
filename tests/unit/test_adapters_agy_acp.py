@@ -128,17 +128,22 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         self.assertFalse(d_out_abs["allowed"])
         self.assertEqual(d_out_abs["outcome"], {"outcome": "selected", "optionId": "reject-once"})
 
-        # Relative traversal escape denied
-        d_out_rel = acp_client.decide_permission(
-            "edit",
-            self._params("edit", raw_input={"file_path": "../outside.txt"}),
-            self.worktree,
-        )
-        self.assertFalse(d_out_rel["allowed"])
+        # Relative traversal escape and in-worktree '..' segments denied
+        for trav_p in ("../outside.txt", "sub/../a.py", os.path.join(self.worktree, "sub", "..", "a.py")):
+            d_trav = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": trav_p}]),
+                self.worktree,
+            )
+            self.assertFalse(d_trav["allowed"], f"traversal path {trav_p!r} must be denied")
 
-        # Exec and unknown kinds denied
-        for k in ("execute", "fetch", "other", "weird_unknown", "", None):
-            d = acp_client.decide_permission("edit", self._params(k), self.worktree)
+        # Move, delete, exec, fetch, other, and unknown kinds denied in edit
+        for k in ("move", "delete", "execute", "fetch", "other", "switch_mode", "weird_unknown", "", None):
+            d = acp_client.decide_permission(
+                "edit",
+                self._params(k, locations=[{"path": in_file}]),
+                self.worktree,
+            )
             self.assertFalse(d["allowed"], f"edit must deny {k!r}")
             self.assertEqual(d["outcome"], {"outcome": "selected", "optionId": "reject-once"})
 
@@ -166,66 +171,93 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         self.assertFalse(d_cancel["allowed"])
         self.assertEqual(d_cancel["outcome"], {"outcome": "cancelled"})
 
-    def test_edit_profile_fails_closed_on_missing_malformed_and_camelcase_paths(self) -> None:
+    def test_edit_profile_requires_structured_paths_and_denies_raw_input_mismatches(self) -> None:
         in_file = os.path.join(self.worktree, "src", "ok.py")
+        other_in_file = os.path.join(self.worktree, "src", "other.py")
 
-        # Missing target paths on edit/delete/move MUST fail closed (P1-1)
-        for kind in ("edit", "delete", "move"):
-            d_missing = acp_client.decide_permission("edit", self._params(kind), self.worktree)
-            self.assertFalse(d_missing["allowed"], f"{kind} without paths must fail closed")
-            self.assertIn("missing target paths", d_missing["reason"])
+        # Missing structured paths on edit MUST fail closed
+        d_missing = acp_client.decide_permission("edit", self._params("edit"), self.worktree)
+        self.assertFalse(d_missing["allowed"])
+        self.assertIn("missing structured target paths", d_missing["reason"])
 
-            d_empty = acp_client.decide_permission(
+        d_empty = acp_client.decide_permission(
+            "edit",
+            self._params("edit", locations=[], raw_input={}),
+            self.worktree,
+        )
+        self.assertFalse(d_empty["allowed"])
+
+        # rawInput-only edits (without structured locations or diff content) MUST be denied
+        for raw_only in (
+            {"filePath": in_file},
+            {"path": "src/ok.py"},
+            {"files": [{"filePath": "sub/a.py"}]},
+            {"edits": [{"path": in_file, "newText": "ok"}]},
+        ):
+            d_raw_only = acp_client.decide_permission(
                 "edit",
-                self._params(kind, locations=[], raw_input={}),
+                self._params("edit", raw_input=raw_only),
                 self.worktree,
             )
-            self.assertFalse(d_empty["allowed"], f"{kind} with empty paths must fail closed")
+            self.assertFalse(d_raw_only["allowed"], f"rawInput-only {raw_only!r} must be denied")
 
-        # camelCase keys inside vs outside worktree
+        # Structured in-worktree edit + matching rawInput path key -> ALLOWED;
+        # mismatching (even in-worktree) or outside path key -> DENIED
         for key in ("filePath", "targetPath", "oldPath", "newPath", "destinationPath"):
-            d_in = acp_client.decide_permission(
+            d_match_abs = acp_client.decide_permission(
                 "edit",
-                self._params("edit", raw_input={key: in_file}),
+                self._params("edit", locations=[{"path": in_file}], raw_input={key: in_file}),
                 self.worktree,
             )
-            self.assertTrue(d_in["allowed"], f"{key} inside worktree should be allowed")
+            self.assertTrue(d_match_abs["allowed"], f"{key} matching structured abs path should be allowed")
+
+            d_match_rel = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_file}], raw_input={key: "src/ok.py"}),
+                self.worktree,
+            )
+            self.assertTrue(d_match_rel["allowed"], f"{key} matching structured rel path should be allowed")
+
+            d_mismatch = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_file}], raw_input={key: other_in_file}),
+                self.worktree,
+            )
+            self.assertFalse(d_mismatch["allowed"], f"{key} pointing to undeclared path must be denied")
+
             d_out = acp_client.decide_permission(
                 "edit",
-                self._params("edit", raw_input={key: self.outside}),
+                self._params("edit", locations=[{"path": in_file}], raw_input={key: self.outside}),
                 self.worktree,
             )
             self.assertFalse(d_out["allowed"], f"{key} outside worktree must be denied")
 
-        # move with in-worktree locations + out-of-worktree camelCase newPath must be denied
-        d_move_escape = acp_client.decide_permission(
-            "edit",
-            self._params("move", locations=[{"path": in_file}], raw_input={"newPath": self.outside}),
-            self.worktree,
-        )
-        self.assertFalse(d_move_escape["allowed"])
-
-        # Dict entries inside rawInput.files / paths
+        # Dict entries inside rawInput.files / paths must match structured paths
         d_dict_in = acp_client.decide_permission(
             "edit",
-            self._params("edit", raw_input={"files": [{"filePath": "sub/a.py"}]}),
+            self._params("edit", locations=[{"path": "sub/a.py"}], raw_input={"files": [{"filePath": "sub/a.py"}]}),
             self.worktree,
         )
         self.assertTrue(d_dict_in["allowed"])
 
         d_dict_out = acp_client.decide_permission(
             "edit",
-            self._params("edit", raw_input={"files": [{"filePath": "sub/a.py"}, {"targetPath": self.outside}]}),
+            self._params(
+                "edit",
+                locations=[{"path": "sub/a.py"}],
+                raw_input={"files": [{"filePath": "sub/a.py"}, {"targetPath": self.outside}]},
+            ),
             self.worktree,
         )
         self.assertFalse(d_dict_out["allowed"])
 
-        # Malformed / non-string values on recognized path keys fail closed
+        # Malformed / non-string values on structured or rawInput path fields fail closed
         for bad_kwargs in (
-            {"raw_input": {"filePath": 123}},
-            {"raw_input": {"paths": "not-a-list"}},
-            {"raw_input": {"files": [{"unknownKey": "sub/a.py"}]}},
+            {"locations": [{"path": in_file}], "raw_input": {"filePath": 123}},
+            {"locations": [{"path": in_file}], "raw_input": {"paths": "not-a-list"}},
+            {"locations": [{"path": in_file}], "raw_input": {"files": [{"unknownKey": "sub/a.py"}]}},
             {"locations": ["not-a-dict"]},  # type: ignore[list-item]
+            {"locations": [{"filePath": in_file}]},
             {"locations": [{"path": in_file}], "raw_input": {"newPath": ["bad"]}},
             {"locations": [{"path": in_file}], "raw_input": ["/etc/passwd"]},  # type: ignore[arg-type]
         ):
@@ -236,9 +268,9 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             )
             self.assertFalse(d_bad["allowed"], f"malformed payload {bad_kwargs!r} must fail closed")
 
-    def test_edit_profile_blocks_content_diff_nested_edits_and_src_target_keys(self) -> None:
-        # Review2 P1-1: ACP toolCall.content diff blocks, nested edit containers, and from/to/src/target keys
+    def test_edit_profile_structured_content_diff_and_nested_raw_input(self) -> None:
         in_file = os.path.join(self.worktree, "src", "ok.py")
+        other_in_file = os.path.join(self.worktree, "src", "other.py")
 
         # 1. content diff block pointing outside worktree alongside in-worktree locations -> DENIED
         d_diff_esc = acp_client.decide_permission(
@@ -309,130 +341,139 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             )
             self.assertFalse(d_bad_n["allowed"], f"malformed nested edit {bad_nested!r} must fail closed")
 
-        # Valid list of edit dicts inside worktree -> ALLOWED; with outside path -> DENIED
+        # Nested edits matching structured locations -> ALLOWED; mismatching or outside -> DENIED
         self.assertTrue(
-            acp_client.decide_permission(
-                "edit",
-                self._params("edit", raw_input={"edits": [{"path": in_file, "newText": "ok"}]}),
-                self.worktree,
-            )["allowed"]
-        )
-        self.assertFalse(
             acp_client.decide_permission(
                 "edit",
                 self._params(
                     "edit",
                     locations=[{"path": in_file}],
-                    raw_input={"edits": [{"path": self.outside, "newText": "bad"}]},
+                    raw_input={"edits": [{"path": in_file, "newText": "ok"}]},
                 ),
                 self.worktree,
             )["allowed"]
         )
+        for bad_edit_path in (other_in_file, self.outside):
+            self.assertFalse(
+                acp_client.decide_permission(
+                    "edit",
+                    self._params(
+                        "edit",
+                        locations=[{"path": in_file}],
+                        raw_input={"edits": [{"path": bad_edit_path, "newText": "bad"}]},
+                    ),
+                    self.worktree,
+                )["allowed"],
+                f"undeclared nested edit path {bad_edit_path!r} must be denied",
+            )
 
-        # 3. Common source/target path keys (from, to, src, srcPath, srcFile, srcUri, target)
-        in_file2 = os.path.join(self.worktree, "src", "renamed.py")
-        d_move_from_to = acp_client.decide_permission(
+    def test_edit_profile_denies_move_delete_plural_keys_newname_and_symlinks(self) -> None:
+        # Review5: stop guessing paths from free-form rawInput.
+        in_a = os.path.join(self.worktree, "src", "a.py")
+        in_b = os.path.join(self.worktree, "src", "b.py")
+        sub_dir = os.path.join(self.worktree, "sub")
+        outside_dir = os.path.join(self.tmp, "outside_dir")
+        os.makedirs(sub_dir, exist_ok=True)
+        os.makedirs(outside_dir, exist_ok=True)
+        sub_a = os.path.join(sub_dir, "a.py")
+
+        # 1. move / rename and delete are ALWAYS denied under edit profile (even with in-worktree structured paths)
+        for denied_kind in ("move", "delete"):
+            for tc_kwargs in (
+                {"locations": [{"path": in_a}]},
+                {"locations": [{"path": in_a}, {"path": in_b}]},
+                {"locations": [{"path": in_a}], "raw_input": {"from": in_a, "to": in_b}},
+                {"raw_input": {"oldPath": in_a, "newName": "renamed.py"}},
+                {"raw_input": {"source_file": in_a, "dest_file": in_b}},
+                {"content": [{"type": "diff", "path": in_a, "newText": "x"}]},
+            ):
+                d = acp_client.decide_permission("edit", self._params(denied_kind, **tc_kwargs), self.worktree)
+                self.assertFalse(d["allowed"], f"{denied_kind} {tc_kwargs!r} must be denied in edit")
+
+        # 2. Plural dynamic path keys in rawInput whose values are not among structured paths -> DENIED
+        for plural_key in (
+            "deleteFiles",
+            "removePaths",
+            "sourcePaths",
+            "destFiles",
+            "targetUris",
+            "extraPaths",
+            "affectedFiles",
+            "extraDirs",
+            "targetDirectories",
+            "backupFolders",
+            "fileNames",
+            "extraLocations",
+        ):
+            for bad_val in ([self.outside], [in_b], self.outside, 123):
+                d_pl = acp_client.decide_permission(
+                    "edit",
+                    self._params("edit", locations=[{"path": in_a}], raw_input={plural_key: bad_val}),
+                    self.worktree,
+                )
+                self.assertFalse(d_pl["allowed"], f"{plural_key}={bad_val!r} must be denied")
+
+        # Nested dict containing plural path key -> DENIED
+        d_nested_pl = acp_client.decide_permission(
             "edit",
             self._params(
-                "move",
-                locations=[{"path": in_file}],
-                raw_input={"from": in_file, "to": self.outside},
+                "edit",
+                locations=[{"path": in_a}],
+                raw_input={"options": {"deleteFiles": [self.outside]}},
             ),
             self.worktree,
         )
-        self.assertFalse(d_move_from_to["allowed"])
+        self.assertFalse(d_nested_pl["allowed"])
 
-        # Single-endpoint move MUST fail closed even when that single endpoint is inside worktree
-        for key in ("from", "to", "src", "srcPath", "srcFile", "srcUri", "target", "destFile", "dstFile"):
-            self.assertFalse(
-                acp_client.decide_permission(
+        # 3. newName / destName / targetName traversal or mismatch -> DENIED
+        for name_key in ("newName", "destName", "destinationName", "targetName", "oldName", "sourceName"):
+            for bad_name in ("../outside.py", "escape/pwn.py", "renamed.py", 123):
+                d_name = acp_client.decide_permission(
                     "edit",
-                    self._params("move", raw_input={key: in_file}),
+                    self._params(
+                        "edit",
+                        locations=[{"path": sub_a}],
+                        raw_input={"oldPath": sub_a, name_key: bad_name},
+                    ),
                     self.worktree,
-                )["allowed"],
-                f"move with only single endpoint {key!r} must fail closed",
-            )
-            self.assertFalse(
-                acp_client.decide_permission(
-                    "edit",
-                    self._params("move", locations=[{"path": in_file}], raw_input={key: self.outside}),
-                    self.worktree,
-                )["allowed"],
-                f"{key} outside worktree must be denied",
-            )
+                )
+                self.assertFalse(d_name["allowed"], f"{name_key}={bad_name!r} must be denied")
 
-        # Paired source + destination inside worktree -> ALLOWED
-        for src_k, dst_k in (
-            ("from", "to"),
-            ("src", "dest"),
-            ("srcPath", "destFile"),
-            ("srcFile", "dstFile"),
-            ("source", "target"),
-            ("oldPath", "newPath"),
-            ("path", "newPath"),
-            ("oldPath", "path"),
-            ("oldPath", "newName"),
-        ):
-            dst_val = "renamed.py" if dst_k == "newName" else in_file2
-            self.assertTrue(
-                acp_client.decide_permission(
-                    "edit",
-                    self._params("move", raw_input={src_k: in_file, dst_k: dst_val}),
-                    self.worktree,
-                )["allowed"],
-                f"move ({src_k!r}, {dst_k!r}) inside worktree should be allowed",
-            )
+        # 4. Symlink escape in structured locations, diff content, or rawInput -> DENIED
+        if sys.platform != "win32":
+            escape_dir_link = os.path.join(sub_dir, "escape")
+            escape_file_link = os.path.join(self.worktree, "escape_file.txt")
+            os.symlink(outside_dir, escape_dir_link)
+            os.symlink(self.outside, escape_file_link)
+            for tc_kwargs in (
+                {"locations": [{"path": escape_file_link}]},
+                {"locations": [{"path": "escape_file.txt"}]},
+                {"locations": [{"path": os.path.join(escape_dir_link, "pwn.py")}]},
+                {"locations": [{"path": "sub/escape/pwn.py"}]},
+                {"content": [{"type": "diff", "path": "sub/escape/pwn.py", "newText": "bad"}]},
+                {"locations": [{"path": sub_a}], "raw_input": {"path": "sub/escape/pwn.py"}},
+                {"locations": [{"path": sub_a}], "raw_input": {"oldPath": sub_a, "newName": "escape/pwn.py"}},
+            ):
+                d_sym = acp_client.decide_permission("edit", self._params("edit", **tc_kwargs), self.worktree)
+                self.assertFalse(d_sym["allowed"], f"symlink escape {tc_kwargs!r} must be denied")
 
-    def test_move_rename_requires_every_endpoint_inside_worktree(self) -> None:
-        in_a = os.path.join(self.worktree, "src", "a.py")
-        in_b = os.path.join(self.worktree, "src", "b.py")
-
-        # 1. Single in-worktree endpoint in locations or rawInput must NOT approve move
-        for tc_kwargs in (
+        # 5. Structured in-worktree edit (locations and/or diff content, matching rawInput) -> ALLOWED
+        for ok_kwargs in (
             {"locations": [{"path": in_a}]},
-            {"locations": [{"path": in_a}, {"path": in_a}]},
-            {"locations": [{"path": in_a}], "raw_input": {"from": in_a}},
-            {"locations": [{"path": in_a}], "raw_input": {"newPath": in_b}},
-            {"raw_input": {"path": in_a}},
-            {"raw_input": {"oldPath": in_a}},
-            {"raw_input": {"newPath": in_b}},
-            {"raw_input": {"paths": [in_a]}},
-            {"raw_input": {"paths": [in_a, in_a]}},
-            {"raw_input": {"moves": [{"from": in_a}]}},
-            {"raw_input": {"moves": [{"from": in_a, "to": in_b}, {"from": in_a}]}},
-            {"content": [{"type": "diff", "path": in_a, "newText": "x"}]},
-        ):
-            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
-            self.assertFalse(d["allowed"], f"incomplete move {tc_kwargs!r} must be denied")
-
-        # 2. Either endpoint outside worktree or extra path-like field outside -> DENIED
-        for tc_kwargs in (
-            {"raw_input": {"from": self.outside, "to": in_b}},
-            {"raw_input": {"from": in_a, "to": self.outside}},
-            {"raw_input": {"oldPath": in_a, "newPath": in_b, "destDir": self.outside}},
-            {"raw_input": {"oldPath": in_a, "newPath": in_b, "backup_file_path": self.outside}},
-            {"raw_input": {"oldPath": in_a, "newName": "../outside.py"}},
-            {"locations": [{"path": in_a}, {"path": self.outside}]},
-            {"locations": [{"path": self.outside}], "raw_input": {"from": in_a, "to": in_b}},
+            {"locations": [{"path": "src/a.py"}]},
+            {"content": [{"type": "diff", "path": in_a, "oldText": "x", "newText": "y"}]},
             {
-                "raw_input": {"from": in_a, "to": in_b},
-                "content": [{"type": "diff", "path": self.outside, "newText": "bad"}],
+                "locations": [{"path": in_a}],
+                "content": [{"type": "diff", "path": "src/a.py", "newText": "y"}],
+                "raw_input": {"path": "src/a.py", "newText": "y", "createFile": True},
             },
-            {"raw_input": {"moves": [{"from": in_a, "to": in_b}, {"from": in_a, "to": self.outside}]}},
+            {
+                "locations": [{"path": in_a}, {"path": in_b}],
+                "raw_input": {"paths": [in_a, "src/b.py"]},
+            },
         ):
-            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
-            self.assertFalse(d["allowed"], f"escaping move {tc_kwargs!r} must be denied")
-
-        # 3. Every endpoint inside worktree -> ALLOWED
-        for tc_kwargs in (
-            {"locations": [{"path": in_a}, {"path": in_b}]},
-            {"locations": [{"path": in_a}], "raw_input": {"from": in_a, "to": in_b}},
-            {"raw_input": {"source_file": in_a, "dest_file": in_b, "overwrite": True}},
-            {"raw_input": {"moves": [{"from": in_a, "to": in_b}]}},
-            {"raw_input": {"paths": [in_a, in_b]}},
-        ):
-            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
-            self.assertTrue(d["allowed"], f"in-worktree move {tc_kwargs!r} should be allowed: {d}")
+            d_ok = acp_client.decide_permission("edit", self._params("edit", **ok_kwargs), self.worktree)
+            self.assertTrue(d_ok["allowed"], f"structured in-worktree edit {ok_kwargs!r} should be allowed: {d_ok}")
 
     def test_never_selects_allow_always_when_allow_once_absent(self) -> None:
         in_file = os.path.join(self.worktree, "src", "a.py")
@@ -520,17 +561,15 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         # Review2 P3-5: unused _redact_obj helper removed
         self.assertFalse(hasattr(acp_client, "_redact_obj"))
 
-    def test_edit_profile_working_dir_keys_do_not_bypass_containment_or_move(self) -> None:
-        # Review4 P1-1: working-directory/context keys must never satisfy target paths,
-        # count as move endpoints, or let subdirectory cwd + relative symlink escape worktree.
+    def test_edit_profile_working_dir_keys_do_not_bypass_containment(self) -> None:
+        # Working-directory/context keys in rawInput are never accepted to satisfy target paths
+        # or override worktree containment (and are denied whenever not among structured paths).
         in_a = os.path.join(self.worktree, "src", "a.py")
         sub_dir = os.path.join(self.worktree, "sub")
-        nested_dir = os.path.join(sub_dir, "nested")
         outside_dir = os.path.join(self.tmp, "outside_dir")
-        os.makedirs(nested_dir, exist_ok=True)
+        os.makedirs(sub_dir, exist_ok=True)
         os.makedirs(outside_dir, exist_ok=True)
 
-        # 1. Missing-target fail-open: cwd / workdir / workingDirectory / baseDir / directory / customDir alone
         for ctx_key in (
             "cwd",
             "workdir",
@@ -543,16 +582,20 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             "folder",
             "customDir",
         ):
-            for kind in ("edit", "delete"):
-                d_missing = acp_client.decide_permission(
-                    "edit",
-                    self._params(kind, raw_input={ctx_key: self.worktree, "item": "/etc/passwd"}),
-                    self.worktree,
-                )
-                self.assertFalse(d_missing["allowed"], f"{kind} with only {ctx_key!r} must fail closed")
-                self.assertIn("missing target paths", d_missing["reason"])
+            d_only = acp_client.decide_permission(
+                "edit",
+                self._params("edit", raw_input={ctx_key: self.worktree, "item": "/etc/passwd"}),
+                self.worktree,
+            )
+            self.assertFalse(d_only["allowed"], f"edit with only {ctx_key!r} must fail closed")
 
-        # 2. Non-string or out-of-worktree working-directory keys fail closed even with valid target path
+            d_with_loc = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_a}], raw_input={ctx_key: sub_dir, "path": in_a}),
+                self.worktree,
+            )
+            self.assertFalse(d_with_loc["allowed"], f"undeclared {ctx_key!r} must fail closed")
+
         for bad_ctx in (
             {"cwd": 123, "path": in_a},
             {"cwd": True, "path": in_a},
@@ -563,82 +606,13 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         ):
             d_bad = acp_client.decide_permission(
                 "edit",
-                self._params("edit", raw_input=bad_ctx),
+                self._params("edit", locations=[{"path": in_a}], raw_input=bad_ctx),
                 self.worktree,
             )
             self.assertFalse(d_bad["allowed"], f"bad context {bad_ctx!r} must fail closed")
 
-        # 3. Single-endpoint move fail-open: working-directory key must NOT count as second move endpoint
-        for bad_move in (
-            {"cwd": self.worktree, "from": "a.py"},
-            {"workdir": self.worktree, "from": "a.py"},
-            {"workingDirectory": self.worktree, "to": "b.py"},
-            {"baseDir": self.worktree, "from": "a.py"},
-            {"directory": self.worktree, "from": "a.py"},
-            {"cwd": sub_dir, "paths": ["a.py", os.path.join(sub_dir, "a.py")]},
-        ):
-            d_mv = acp_client.decide_permission(
-                "edit",
-                self._params("move", raw_input=bad_move),
-                self.worktree,
-            )
-            self.assertFalse(d_mv["allowed"], f"move {bad_move!r} must fail closed")
-
-        # 4. Subdirectory cwd + relative symlink escape (POSIX) & parent traversal escape
-        if sys.platform != "win32":
-            os.symlink(outside_dir, os.path.join(sub_dir, "escape"))
-            os.symlink(outside_dir, os.path.join(nested_dir, "escape"))
-            for tc_kwargs in (
-                {"raw_input": {"cwd": sub_dir, "path": "escape/pwn.txt"}},
-                {"raw_input": {"workingDirectory": sub_dir, "path": "escape/pwn.txt"}},
-                {"raw_input": {"baseDir": sub_dir, "path": "escape/pwn.txt"}},
-                {"raw_input": {"directory": sub_dir, "path": "escape/pwn.txt"}},
-                {"raw_input": {"cwd": "sub", "path": "escape/pwn.txt"}},
-                {"raw_input": {"cwd": sub_dir}, "locations": [{"path": "escape/pwn.txt"}]},
-                {
-                    "raw_input": {"cwd": sub_dir},
-                    "content": [{"type": "diff", "path": "escape/pwn.txt", "newText": "bad"}],
-                },
-                {"raw_input": {"cwd": sub_dir, "edits": [{"cwd": "nested", "path": "escape/pwn.txt"}]}},
-            ):
-                d_esc = acp_client.decide_permission(
-                    "edit",
-                    self._params("edit", **tc_kwargs),
-                    self.worktree,
-                )
-                self.assertFalse(d_esc["allowed"], f"symlink escape {tc_kwargs!r} must be denied")
-
-            d_mv_esc = acp_client.decide_permission(
-                "edit",
-                self._params("move", raw_input={"cwd": sub_dir, "from": "a.py", "to": "escape/pwn.txt"}),
-                self.worktree,
-            )
-            self.assertFalse(d_mv_esc["allowed"])
-
-        # Relative parent traversal under subdirectory cwd still denied (could escape if tool ignores cwd)
-        d_trav = acp_client.decide_permission(
-            "edit",
-            self._params("edit", raw_input={"cwd": sub_dir, "path": "../outside.txt"}),
-            self.worktree,
-        )
-        self.assertFalse(d_trav["allowed"])
-
-        # 5. Legitimate in-worktree cwd + safe relative target paths remain allowed
-        d_ok_edit = acp_client.decide_permission(
-            "edit",
-            self._params("edit", raw_input={"cwd": sub_dir, "path": "ok.py"}),
-            self.worktree,
-        )
-        self.assertTrue(d_ok_edit["allowed"], d_ok_edit)
-        d_ok_move = acp_client.decide_permission(
-            "edit",
-            self._params("move", raw_input={"cwd": sub_dir, "from": "a.py", "to": "b.py"}),
-            self.worktree,
-        )
-        self.assertTrue(d_ok_move["allowed"], d_ok_move)
-
     def test_edit_profile_bool_flag_prefixes_still_check_string_and_nonbool_paths(self) -> None:
-        # Review4 P1-2: _BOOL_FLAG_PREFIXES keys may only be skipped when their value is a bool.
+        # _BOOL_FLAG_PREFIXES keys may only be skipped when their value is a bool.
         in_a = os.path.join(self.worktree, "src", "a.py")
 
         for key in (
@@ -657,6 +631,8 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             "hasFile",
             "createDirectory",
             "deleteDir",
+            "deleteFiles",
+            "removePaths",
         ):
             d_esc = acp_client.decide_permission(
                 "edit",
@@ -665,12 +641,13 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             )
             self.assertFalse(d_esc["allowed"], f"{key}={self.outside!r} must be denied")
 
-        # Non-bool, non-string values on prefixed path keys fail closed as malformed
+        # Non-bool, non-string values on prefixed path keys fail closed
         for bad_raw in (
             {"deleteFile": 123},
             {"createFile": [self.outside]},
             {"removePath": {"path": self.outside}},
             {"createDirectory": 42},
+            {"deleteFiles": [self.outside]},
         ):
             d_bad = acp_client.decide_permission(
                 "edit",
@@ -679,30 +656,32 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
             )
             self.assertFalse(d_bad["allowed"], f"non-bool {bad_raw!r} must fail closed")
 
-        # Legitimate boolean flags remain allowed
+        # Legitimate boolean flags remain allowed alongside structured locations
         d_bool_ok = acp_client.decide_permission(
             "edit",
             self._params(
                 "edit",
+                locations=[{"path": in_a}],
                 raw_input={
                     "path": in_a,
                     "deleteFile": False,
                     "createFile": True,
                     "overwriteFile": True,
                     "createDirectory": True,
+                    "deleteFiles": False,
                 },
             ),
             self.worktree,
         )
         self.assertTrue(d_bool_ok["allowed"], d_bool_ok)
 
-        # In-worktree string target under deleteFile is allowed
-        d_del_ok = acp_client.decide_permission(
+        # kind="delete" is denied under edit profile even with in-worktree locations
+        d_del = acp_client.decide_permission(
             "edit",
-            self._params("delete", raw_input={"deleteFile": in_a}),
+            self._params("delete", locations=[{"path": in_a}], raw_input={"deleteFile": in_a}),
             self.worktree,
         )
-        self.assertTrue(d_del_ok["allowed"], d_del_ok)
+        self.assertFalse(d_del["allowed"], d_del)
 
     def test_find_model_config_option_continues_past_non_list_options(self) -> None:
         # P3-4: first matching model option has non-list options; second valid option must still be found
@@ -1017,7 +996,31 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
             t_keep = [json.loads(line) for line in f if line.strip()]
         self.assertFalse(any(m.get("method") == "session/prompt" for m in t_keep))
 
-        # 6. No model requested when models are not advertised -> succeeds normally
+        # 6. Agent returns non-dict/null result for set_config_option -> protocol_error before prompting (Review5 P3)
+        trace_bad_cfg = os.path.join(self.tmp, "trace_bad_cfg.jsonl")
+        rc_bad, doc_bad = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model="gemini-acp-pro",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "happy",
+                "FAKE_ACP_ADVERTISE_MODEL": "1",
+                "FAKE_ACP_BAD_CFG_RESULT": "1",
+                "FAKE_ACP_TRACE": trace_bad_cfg,
+            }),
+        )
+        self.assertEqual(rc_bad, 1, doc_bad)
+        self.assertFalse(doc_bad["model_applied"])
+        self.assertEqual(doc_bad["error_kind"], "protocol_error")
+        with open(trace_bad_cfg, "r", encoding="utf-8") as f:
+            t_bad = [json.loads(line) for line in f if line.strip()]
+        self.assertFalse(any(m.get("method") == "session/prompt" for m in t_bad))
+
+        # 7. No model requested when models are not advertised -> succeeds normally
         rc6, doc6 = acp_client.run_acp_session(
             agent_argv=_fake_agent_argv(),
             prompt_text="hi",
@@ -2070,6 +2073,203 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertFalse(terminate_calls[0].get("close_stdin"))
         fake_stdin.close.assert_not_called()
 
+    def test_stalled_stdin_in_wait_for_response_skips_cancel_and_preserves_writer_thread(self) -> None:
+        # Review5 P2-3: when replying to session/request_permission inside _wait_for_response
+        # stalls on stdin, stdin_stalled must prevent _cancel_active_prompt, prevent spawning
+        # a second writer thread, and preserve the live writer thread reference.
+        in_file = os.path.join(self.ws, "a.py")
+
+        def _make_fake_stdout() -> Any:
+            frames = [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}).encode() + b"\n",
+                json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s_stall"}}).encode() + b"\n",
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "s_stall",
+                        "toolCall": {"toolCallId": "tc1", "kind": "edit", "locations": [{"path": in_file}]},
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                        ],
+                    },
+                }).encode() + b"\n",
+            ]
+            idx = 0
+            stop_read = threading.Event()
+
+            class _FakeStdout:
+                def readline(self, _n: int = -1) -> bytes:
+                    nonlocal idx
+                    if idx < len(frames):
+                        b = frames[idx]
+                        idx += 1
+                        return b
+                    stop_read.wait(timeout=2.0)
+                    return b""
+
+                def close(self) -> None:
+                    stop_read.set()
+
+            return _FakeStdout(), stop_read
+
+        # 1. Windows writer-thread path: 4th write (permission reply) blocks -> timeout,
+        # NO session/cancel attempted, NO 5th write/thread spawned, proc.stdin NOT closed.
+        unblock = threading.Event()
+        fake_stdout_w, stop_read_w = _make_fake_stdout()
+        fake_stdin_w = mock.MagicMock()
+        fake_stdin_w.fileno.return_value = 9998
+        fake_stderr_w = mock.MagicMock()
+        fake_stderr_w.read.return_value = b""
+        fake_proc_w = mock.MagicMock()
+        fake_proc_w.stdin = fake_stdin_w
+        fake_proc_w.stdout = fake_stdout_w
+        fake_proc_w.stderr = fake_stderr_w
+        fake_proc_w.poll.return_value = 0
+        fake_proc_w.returncode = 0
+
+        orig_os_write = os.write
+        written_msgs_w: List[Dict[str, Any]] = []
+        write_calls_w = 0
+
+        def win_os_write(fd: int, data: Any) -> int:
+            nonlocal write_calls_w
+            if fd != 9998:
+                return orig_os_write(fd, data)
+            raw = bytes(data)
+            write_calls_w += 1
+            msg = json.loads(raw.decode("utf-8"))
+            written_msgs_w.append(msg)
+            # 1: initialize, 2: session/new, 3: session/prompt, 4: permission reply (blocks!)
+            if write_calls_w >= 4:
+                unblock.wait(timeout=5.0)
+                raise BrokenPipeError("unblocked after test")
+            return len(raw)
+
+        terminate_calls_w: List[Dict[str, Any]] = []
+
+        def spy_term_w(proc: Any, job: Any, **kw: Any) -> None:
+            terminate_calls_w.append(dict(kw))
+            stop_read_w.set()
+
+        try:
+            with mock.patch.object(acp_client.sys, "platform", "win32"), \
+                    mock.patch.object(acp_client, "_can_use_win_jobs", return_value=False), \
+                    mock.patch("mesh.adapters.acp_client.plat_perms.fchmod_private"), \
+                    mock.patch(
+                        "mesh.adapters.acp_client.open_regular_nofollow",
+                        side_effect=lambda p, fl, mode=0o600, label="": os.open(p, fl, mode),
+                    ), \
+                    mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc_w), \
+                    mock.patch("mesh.adapters.acp_client.os.write", side_effect=win_os_write), \
+                    mock.patch("mesh.adapters.acp_client._terminate_child", side_effect=spy_term_w):
+                rc_w, doc_w = acp_client.run_acp_session(
+                    agent_argv=["fake"],
+                    prompt_text="hi",
+                    cwd=self.ws,
+                    run_dir=self.run_dir,
+                    profile="edit",
+                    timeout_s=0.25,
+                    handshake_timeout_s=0.25,
+                    cancel_grace_s=1.0,
+                    env=_base_env(),
+                )
+        finally:
+            stop_read_w.set()
+            unblock.set()
+
+        self.assertEqual(rc_w, 124, doc_w)
+        self.assertEqual(doc_w["error_kind"], "timeout")
+        # Exactly 4 writes (init, session/new, session/prompt, stalled permission reply); never session/cancel!
+        self.assertEqual(write_calls_w, 4, written_msgs_w)
+        self.assertFalse(any(m.get("method") == "session/cancel" for m in written_msgs_w))
+        events_w = Path(self.run_dir, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+        self.assertNotIn("session_cancel_sent", events_w)
+        self.assertEqual(len(terminate_calls_w), 1)
+        self.assertFalse(terminate_calls_w[0].get("close_stdin"))
+        fake_stdin_w.close.assert_not_called()
+
+        # 2. POSIX path: stalled permission reply sets stdin_stalled and skips session/cancel without extra grace delay
+        if sys.platform != "win32":
+            run_dir_p = os.path.join(self.tmp, "run_posix_stall")
+            os.makedirs(run_dir_p, exist_ok=True)
+            r_fd, w_fd = os.pipe()
+            self.addCleanup(lambda: os.close(r_fd))
+            fake_stdin_p = os.fdopen(w_fd, "wb", buffering=0)
+            self.addCleanup(lambda: fake_stdin_p.close() if not fake_stdin_p.closed else None)
+            fake_stdout_p, stop_read_p = _make_fake_stdout()
+            fake_stderr_p = mock.MagicMock()
+            fake_stderr_p.read.return_value = b""
+            fake_proc_p = mock.MagicMock()
+            fake_proc_p.stdin = fake_stdin_p
+            fake_proc_p.stdout = fake_stdout_p
+            fake_proc_p.stderr = fake_stderr_p
+            fake_proc_p.poll.return_value = 0
+            fake_proc_p.returncode = 0
+
+            written_msgs_p: List[Dict[str, Any]] = []
+            write_calls_p = 0
+
+            def posix_os_write(fd: int, data: Any) -> int:
+                nonlocal write_calls_p
+                if fd != w_fd or fake_stdin_p.closed:
+                    return orig_os_write(fd, data)
+                raw = bytes(data)
+                if write_calls_p >= 3:
+                    raise BlockingIOError("simulated full stdin pipe")
+                write_calls_p += 1
+                written_msgs_p.append(json.loads(raw.decode("utf-8")))
+                return len(raw)
+
+            t0 = time.monotonic()
+            try:
+                with mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc_p), \
+                        mock.patch("mesh.adapters.acp_client.os.write", side_effect=posix_os_write), \
+                        mock.patch(
+                            "mesh.adapters.acp_client._terminate_child",
+                            side_effect=lambda *a, **kw: stop_read_p.set(),
+                        ):
+                    rc_p, doc_p = acp_client.run_acp_session(
+                        agent_argv=["fake"],
+                        prompt_text="hi",
+                        cwd=self.ws,
+                        run_dir=run_dir_p,
+                        profile="edit",
+                        timeout_s=0.2,
+                        handshake_timeout_s=0.2,
+                        cancel_grace_s=2.0,
+                        env=_base_env(),
+                    )
+            finally:
+                stop_read_p.set()
+            elapsed_p = time.monotonic() - t0
+            self.assertEqual(rc_p, 124, doc_p)
+            self.assertEqual(doc_p["error_kind"], "timeout")
+            self.assertFalse(any(m.get("method") == "session/cancel" for m in written_msgs_p))
+            events_p = Path(run_dir_p, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+            self.assertNotIn("session_cancel_sent", events_p)
+            # Must not stall for cancel_grace_s=2.0s after timeout_s=0.2s
+            self.assertLess(elapsed_p, 1.5, f"stalled POSIX stdin waited {elapsed_p:.2f}s (cancel_grace_s leak)")
+
+    def test_events_writer_never_appends_smaller_events_after_events_truncated(self) -> None:
+        # Review5 P3-4: once events_truncated is written, smaller subsequent events must NOT be appended.
+        ev_path = os.path.join(self.tmp, "trunc_events.jsonl")
+        writer = acp_client._EventsWriter(ev_path, max_bytes=120, emit_stdout=False)
+        try:
+            writer.write_event({"event": "first", "n": 1})
+            # Large event overflows max_bytes -> emits events_truncated
+            writer.write_event({"event": "huge", "pad": "X" * 200})
+            self.assertTrue(writer.truncated)
+            # Tiny subsequent event must NOT be written even if written + len(line) <= max_bytes
+            writer.write_event({"e": "tiny"})
+        finally:
+            writer.close()
+        lines = [json.loads(ln) for ln in Path(ev_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(lines[-1]["event"], "events_truncated")
+        self.assertFalse(any(ev.get("e") == "tiny" for ev in lines))
+
     def test_newline_free_stream_emits_stdout_activity_heartbeat_without_leaking_secrets(self) -> None:
         # Review4 P3-2: slow newline-free agent_message_chunk stream must emit rate-limited,
         # secret-free JSONL activity heartbeats to stdout before turn completion.
@@ -2346,6 +2546,31 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         self.assertNotIn("malformed_lines", r_corrupt.usage)
         self.assertNotIn("oversized_lines", r_corrupt.usage)
 
+        # 9. Review5 P3-6: parse() re-redacts doc["usage"] for defense in depth
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "session_id": "sess_usage_sec",
+                    "stop_reason": "end_turn",
+                    "final_text": "ok",
+                    "error": None,
+                    "usage": {
+                        "inputTokens": 42,
+                        "api_key": "raw-usage-secret-should-redact",
+                        "note": "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                    },
+                },
+                f,
+            )
+        r_usec = self.adapter.parse(self.run_dir)
+        assert r_usec.usage is not None
+        self.assertEqual(r_usec.usage["inputTokens"], 42)
+        usage_json = json.dumps(r_usec.usage["agent_usage"])
+        self.assertNotIn("raw-usage-secret-should-redact", usage_json)
+        self.assertNotIn("sk-ant-api03-", usage_json)
+        self.assertIn("[REDACTED]", usage_json)
+
     def test_probe_mocks_version_and_help_never_runs_acp(self) -> None:
         # Not installed
         with mock.patch.object(AgyAcpAdapter, "resolve_binary", return_value=None):
@@ -2386,6 +2611,19 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
             p_no = self.adapter.probe()
         self.assertEqual(p_no.status, "unverified")
         self.assertEqual(p_no.capabilities["headless"]["verification"], "unverified")
+
+        # Review5 P3-7: colon-suffixed help entry ("  acp: ...") probes as partially_verified
+        def fake_ro_colon(argv: List[str], timeout_s: float = 5.0, **_kw: Any) -> ReadonlyCmdResult:
+            if argv[1:] == ["--version"]:
+                return ReadonlyCmdResult(0, "agy 1.6.0\n", "", "h1", "agy 1.6.0\n")
+            help_txt = "Usage: agy [command]\nCommands:\n  acp: Run ACP stdio server\n"
+            return ReadonlyCmdResult(0, help_txt, "", "h2", help_txt)
+
+        with mock.patch.object(AgyAcpAdapter, "resolve_binary", return_value="/fake/bin/agy"), \
+                mock.patch("mesh.adapters.agy_acp.run_readonly_cmd", side_effect=fake_ro_colon):
+            p_col = self.adapter.probe()
+        self.assertEqual(p_col.status, "partially_verified")
+        self.assertEqual(p_col.capabilities["headless"]["verification"], "help")
 
     def test_stop_on_tripwire_hides_shims(self) -> None:
         shims_dir = str(REPO_ROOT / "tests" / "shims")

@@ -27,7 +27,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from mesh.adapters import vendor_stream as vs
-from mesh.core.redact import redact
+from mesh.core.redact import redact, redact_value
 from mesh.adapters.base import (
     Adapter,
     Capability,
@@ -50,7 +50,7 @@ from mesh.adapters.base import (
 ACP_EVENTS_FILENAME = "acp-events.jsonl"
 ACP_RESULT_FILENAME = "acp-result.json"
 DEFAULT_FALLBACK_MAX_TEXT_BYTES = 2 * 1024 * 1024
-_ACP_SUBCMD_RE = re.compile(r"(?:^|[\s,\[(])acp(?:[\s,\])]|$)", re.MULTILINE)
+_ACP_SUBCMD_RE = re.compile(r"(?:^|[\s,\[(])acp(?:[\s,\]:]|$)", re.MULTILINE)
 _INSTALL_HINT = "agy not found on PATH: install Antigravity CLI (agy) or pass --binary <path>"
 
 
@@ -309,10 +309,12 @@ class AgyAcpAdapter(Adapter):
             "text_truncated": bool(doc.get("text_truncated")),
         }
         if isinstance(doc.get("usage"), dict):
-            usage_out["agent_usage"] = doc["usage"]
-            for k, v in doc["usage"].items():
-                if isinstance(v, int) and not isinstance(v, bool) and k not in usage_out:
-                    usage_out[k] = v
+            redacted_usage = redact_value(doc["usage"], jsonl=True)
+            if isinstance(redacted_usage, dict):
+                usage_out["agent_usage"] = redacted_usage
+                for k, v in redacted_usage.items():
+                    if isinstance(v, int) and not isinstance(v, bool) and k not in usage_out:
+                        usage_out[k] = v
         malformed_lines = _safe_nonneg_int(doc.get("malformed_lines"), 0)
         if malformed_lines:
             usage_out["malformed_lines"] = malformed_lines

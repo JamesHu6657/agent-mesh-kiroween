@@ -386,7 +386,7 @@ existing `agy` (`agy --print`) adapter unchanged.
   bounded line, text, event log, and stderr sizes plus timeout/signal process-tree cleanup.
 - **Permission profiles (fail closed)**:
   - `readonly`: allows `read`/`search`/`think`; denies writes, execution, and unknown tool kinds.
-  - `edit`: allows `read`/`search`/`think` and edits (`edit`/`delete`/`move`) whose target paths stay within the worktree; denies execution and unknown kinds.
+  - `edit`: allows `read`/`search`/`think`, plus `edit` tool calls that declare at least one target path via ACP structured fields (`toolCall.locations[].path` or `content[]` items of type `diff` `.path`) where every path is absolute or worktree-relative, contains no `..` traversal segments, resolves (including symlinks) inside the worktree, and has no path-like key in `rawInput` whose value is outside those structured paths; denies `move`, `delete`, `execute`, `fetch`, `other`, and unknown kinds.
   - `unrestricted`: allows known ACP tool kinds; still fails closed on unknown or missing kinds.
   - `dev` and `elevated` raise `ProfileUnsupported`.
 - **Model & effort**: `reasoning_effort` is marked unsupported (`EffortUnsupported`). A
