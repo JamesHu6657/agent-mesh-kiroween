@@ -119,6 +119,65 @@ def main() -> int:
                 sys.stderr.write("HEAD_NOISE_START_" + ("X" * 1024) + "\nFATAL TRAILING: 401 Unauthorized\n")
                 sys.stderr.flush()
                 return 2
+            if mode == "stderr_overflow_secrets":
+                case = os.environ.get("FAKE_ACP_STDERR_CASE", "")
+                tail_marker = " TAIL_END_OK\n"
+                if case == "boundary_bearer":
+                    # Place Bearer secret so the 128-byte tail boundary cuts inside the secret value
+                    sys.stderr.write(
+                        "H" * 100
+                        + "\nAuthorization: Bearer bearer_supersecret_value_1234567890"
+                        + ("." * 105)
+                        + tail_marker
+                    )
+                elif case == "boundary_url":
+                    sys.stderr.write(
+                        "H" * 100
+                        + "\nhttps://alice:urlpass_secret_1234567890@example.com/repo"
+                        + ("." * 95)
+                        + tail_marker
+                    )
+                elif case == "boundary_token":
+                    sys.stderr.write(
+                        "H" * 100
+                        + "\nerr sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+                        + ("." * 90)
+                        + tail_marker
+                    )
+                elif case == "boundary_exact":
+                    exact_val = os.environ.get("GEMINI_API_KEY", "gemini_exact_stderr_9876543210_SECRETSUFFIX")
+                    sys.stderr.write(
+                        "H" * 100
+                        + f"\nleaked={exact_val}"
+                        + ("." * 105)
+                        + tail_marker
+                    )
+                elif case == "boundary_pem":
+                    sys.stderr.write(
+                        "-----BEGIN RSA PRIVATE KEY-----\n"
+                        + ("MIIEpAIBAAKCAQEASECRETKEYBODYLINE1234567890\n" * 6)
+                        + "-----END RSA PRIVATE KEY-----\n"
+                        + "AFTER_PEM_OK\n"
+                    )
+                sys.stderr.flush()
+                return 2
+            if mode == "perm_invalid_session":
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_init", "kind": "read"},
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                _trace({"perm_phase": "initialize", "reply": _read_msg()})
             if mode == "malformed_init":
                 sys.stdout.write("{not-valid-json-init\n")
                 sys.stdout.flush()
@@ -175,6 +234,23 @@ def main() -> int:
             continue
 
         if method == "session/new":
+            if mode == "perm_invalid_session":
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_new", "kind": "read"},
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                _trace({"perm_phase": "session/new", "reply": _read_msg()})
             res: Dict[str, Any] = {"sessionId": session_id}
             if advertise_model:
                 res["configOptions"] = [
@@ -201,6 +277,23 @@ def main() -> int:
             continue
 
         if method == "session/set_config_option":
+            if mode == "perm_invalid_session":
+                srv_id = next_server_id
+                next_server_id += 1
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": srv_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc_cfg", "kind": "read"},
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                _trace({"perm_phase": "session/set_config_option", "reply": _read_msg()})
             if reject_model:
                 _send({
                     "jsonrpc": "2.0",
@@ -241,6 +334,41 @@ def main() -> int:
                 sys.stdout.write("<<<not json at all>>>\n")
                 sys.stdout.flush()
                 return 0
+
+            if mode == "malformed_json_custom":
+                raw_line = os.environ.get("FAKE_ACP_MALFORMED_LINE", "<<<bad>>>")
+                sys.stdout.write(raw_line + "\n")
+                sys.stdout.flush()
+                return 0
+
+            if mode == "perm_invalid_session":
+                opts_inv = [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ]
+                inv_cases = [
+                    ("wrong_sid", "sess_wrong_999", {"toolCallId": "tc_spoof", "kind": "read"}),
+                    ("missing_sid", None, {"toolCallId": "tc_nosid", "kind": "read"}),
+                    ("valid_sid", session_id, {"toolCallId": "tc_ok", "kind": "read"}),
+                    # Reuse tc_spoof without kind: must fail closed because wrong_sid did not record it
+                    ("spoof_followup", session_id, {"toolCallId": "tc_spoof"}),
+                ]
+                for label, sid_val, tc_obj in inv_cases:
+                    srv_id = next_server_id
+                    next_server_id += 1
+                    p_obj: Dict[str, Any] = {"toolCall": tc_obj, "options": opts_inv}
+                    if sid_val is not None:
+                        p_obj["sessionId"] = sid_val
+                    _send({
+                        "jsonrpc": "2.0",
+                        "id": srv_id,
+                        "method": "session/request_permission",
+                        "params": p_obj,
+                    })
+                    _trace({"perm_phase": label, "reply": _read_msg()})
+                _send_chunk(session_id, "perm_invalid_session done")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
 
             if mode == "timeout":
                 _send_chunk(session_id, "starting slow turn...")

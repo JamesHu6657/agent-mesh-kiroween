@@ -2352,6 +2352,237 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertEqual(Path(target).read_text(encoding="utf-8"), "untouched")
         self.assertTrue(os.path.isfile(os.path.join(self.run_dir, acp_client.ACP_RESULT_FILENAME)))
 
+    def test_malformed_json_redacts_before_slicing_sample(self) -> None:
+        # Review6 P2-1: malformed_json samples (both invalid JSON and non-object JSON)
+        # must be redacted BEFORE slicing to 200 chars so secrets spanning index 200 never leak prefixes.
+        exact_secret = "gemini_exact_secret_9876543210_TAIL"
+        aiza_secret = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+        url_secret = "urlsecret_pass_123456"
+        sk_secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+
+        cases = [
+            (
+                "exact_env_invalid_json",
+                "{" + ("P" * 189) + " " + exact_secret + " trailing",
+                {"GEMINI_API_KEY": exact_secret},
+                ["gemini_exact", "9876543210"],
+            ),
+            (
+                "aiza_regex_invalid_json",
+                "{" + ("Q" * 189) + " " + aiza_secret + " trailing",
+                {},
+                ["AIzaSyAbCd", "EfGhIjKlMn"],
+            ),
+            (
+                "url_cred_invalid_json",
+                "{" + ("R" * 172) + f" https://alice:{url_secret}@example.com/repo",
+                {},
+                ["urlsecret_", "pass_123456"],
+            ),
+            (
+                "non_object_json_array_sk_token",
+                json.dumps([("S" * 186) + " " + sk_secret]),
+                {},
+                ["sk-ant-api", "ABCDEFGHIJ"],
+            ),
+        ]
+
+        for idx, (label, raw_line, extra_env, forbidden_fragments) in enumerate(cases):
+            with self.subTest(case=label):
+                rd = os.path.join(self.tmp, f"run_malformed_sec_{idx}")
+                os.makedirs(rd, exist_ok=True)
+                recorded_stdout: List[str] = []
+
+                class _CapStdout:
+                    encoding = "utf-8"
+
+                    def write(self, s: str) -> int:
+                        recorded_stdout.append(s)
+                        return len(s)
+
+                    def flush(self) -> None:
+                        pass
+
+                env = _base_env({
+                    "FAKE_ACP_MODE": "malformed_json_custom",
+                    "FAKE_ACP_MALFORMED_LINE": raw_line,
+                    **extra_env,
+                })
+                with mock.patch.object(sys, "stdout", _CapStdout()):
+                    rc, doc = acp_client.run_acp_session(
+                        agent_argv=_fake_agent_argv(),
+                        prompt_text="hi",
+                        cwd=self.ws,
+                        run_dir=rd,
+                        profile="readonly",
+                        timeout_s=5.0,
+                        emit_stdout=True,
+                        env=env,
+                    )
+                self.assertEqual(rc, 1, doc)
+                self.assertEqual(doc["error_kind"], "malformed_json")
+                self.assertEqual(doc["malformed_lines"], 1)
+
+                events_raw = Path(rd, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+                stdout_raw = "".join(recorded_stdout)
+                for frag in forbidden_fragments:
+                    self.assertNotIn(frag, events_raw, f"{label}: leaked {frag!r} in events")
+                    self.assertNotIn(frag, stdout_raw, f"{label}: leaked {frag!r} in stdout")
+
+                malformed_events = [
+                    json.loads(ln)
+                    for ln in events_raw.splitlines()
+                    if ln.strip() and json.loads(ln).get("event") == "malformed_json"
+                ]
+                self.assertEqual(len(malformed_events), 1)
+                sample = malformed_events[0]["sample"]
+                self.assertLessEqual(len(sample), 200)
+                self.assertIn("[REDACTED", sample)
+
+    def test_stderr_tail_redacts_stream_before_truncation_boundaries(self) -> None:
+        # Review6 P2-2: rolling stderr_tail must stream through StreamRedactor before tail trimming
+        # so credentials straddling the max_stderr_bytes boundary (including evicted PEM headers) never leak.
+        exact_secret = "gemini_exact_stderr_9876543210_SECRETSUFFIX"
+        cases = [
+            (
+                "boundary_bearer",
+                {},
+                ["bearer_supersecret", "value_1234567890", "1234567890"],
+                "TAIL_END_OK",
+            ),
+            (
+                "boundary_url",
+                {},
+                ["urlpass_secret", "1234567890"],
+                "TAIL_END_OK",
+            ),
+            (
+                "boundary_token",
+                {},
+                ["sk-ant-api03", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "1234567890"],
+                "TAIL_END_OK",
+            ),
+            (
+                "boundary_exact",
+                {"GEMINI_API_KEY": exact_secret},
+                ["gemini_exact_stderr", "9876543210_SECRETSUFFIX", "SECRETSUFFIX"],
+                "TAIL_END_OK",
+            ),
+            (
+                "boundary_pem",
+                {},
+                ["MIIEpAIBAAKCAQEA", "SECRETKEYBODYLINE"],
+                "AFTER_PEM_OK",
+            ),
+        ]
+        adapter = AgyAcpAdapter()
+        for idx, (case_name, extra_env, forbidden, expected_tail) in enumerate(cases):
+            with self.subTest(case=case_name):
+                rd = os.path.join(self.tmp, f"run_stderr_sec_{idx}")
+                os.makedirs(rd, exist_ok=True)
+                rc, doc = acp_client.run_acp_session(
+                    agent_argv=_fake_agent_argv(),
+                    prompt_text="hi",
+                    cwd=self.ws,
+                    run_dir=rd,
+                    profile="readonly",
+                    timeout_s=5.0,
+                    max_stderr_bytes=128,
+                    env=_base_env({
+                        "FAKE_ACP_MODE": "stderr_overflow_secrets",
+                        "FAKE_ACP_STDERR_CASE": case_name,
+                        **extra_env,
+                    }),
+                )
+                self.assertEqual(rc, 1, doc)
+                tail = doc["stderr_tail"]
+                self.assertIn(expected_tail, tail)
+                for frag in forbidden:
+                    self.assertNotIn(frag, tail, f"{case_name}: leaked {frag!r} in stderr_tail={tail!r}")
+                parsed = adapter.parse(rd)
+                assert parsed.usage is not None
+                parsed_tail = parsed.usage.get("stderr_tail", "")
+                for frag in forbidden:
+                    self.assertNotIn(frag, parsed_tail, f"{case_name}: leaked {frag!r} in parsed stderr_tail")
+
+        # Direct unit test of _stderr_drainer_thread: multi-byte UTF-8 split across chunks
+        # and trailing non-newline-terminated secret flushed cleanly on EOF.
+        raw_stream_bytes = (
+            ("é" * 40 + "\n").encode("utf-8")
+            + b"password=nonl_tail_secret_9876543210"
+        )
+
+        class _ChunkedStream:
+            def __init__(self, data: bytes, step: int = 3) -> None:
+                self._data = data
+                self._pos = 0
+                self._step = step
+
+            def read(self, _n: int = 4096) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                out = self._data[self._pos:self._pos + self._step]
+                self._pos += self._step
+                return out
+
+        buf = bytearray()
+        lock = threading.Lock()
+        acp_client._stderr_drainer_thread(_ChunkedStream(raw_stream_bytes, step=3), buf, 64, lock, exact_values=[])
+        lead = 0
+        while lead < len(buf) and (buf[lead] & 0xC0) == 0x80:
+            lead += 1
+        decoded = bytes(buf[lead:]).decode("utf-8", errors="replace")
+        self.assertIn("password=[REDACTED]", decoded)
+        self.assertNotIn("nonl_tail_secret", decoded)
+        self.assertNotIn("\ufffd", decoded)
+
+    def test_permission_request_validates_phase_and_active_session_id(self) -> None:
+        # Review6 P3-3: session/request_permission must fail closed outside session/prompt
+        # or with missing/mismatched sessionId, without polluting tracked_tool_calls.
+        trace_path = os.path.join(self.tmp, "perm_invalid_trace.jsonl")
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="check session validation",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model="gemini-acp-pro",
+            timeout_s=5.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "perm_invalid_session",
+                "FAKE_ACP_ADVERTISE_MODEL": "1",
+                "FAKE_ACP_TRACE": trace_path,
+            }),
+        )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(doc["stop_reason"], "end_turn")
+        self.assertEqual(doc["permission_allowed"], 1)
+        self.assertEqual(doc["permission_denied"], 6)
+
+        trace_entries = [
+            json.loads(ln)
+            for ln in Path(trace_path).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        by_phase = {e["perm_phase"]: e["reply"] for e in trace_entries if "perm_phase" in e}
+        for denied_phase in ("initialize", "session/new", "session/set_config_option", "wrong_sid", "missing_sid"):
+            self.assertIn(denied_phase, by_phase)
+            self.assertEqual(
+                by_phase[denied_phase]["result"],
+                {"outcome": {"outcome": "cancelled"}},
+                f"{denied_phase} must fail closed with cancelled",
+            )
+        # Valid read during session/prompt with active sessionId is allowed
+        self.assertEqual(
+            by_phase["valid_sid"]["result"],
+            {"outcome": {"outcome": "selected", "optionId": "allow-once"}},
+        )
+        # Follow-up reusing tc_spoof without kind must fail closed (wrong_sid must not pollute tracked_tool_calls)
+        self.assertEqual(
+            by_phase["spoof_followup"]["result"],
+            {"outcome": {"outcome": "selected", "optionId": "reject-once"}},
+        )
+
 
 class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
     """Tests for ``AgyAcpAdapter`` build/parse/probe, registry, and opt-in UI grouping."""
@@ -2570,6 +2801,118 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         self.assertNotIn("raw-usage-secret-should-redact", usage_json)
         self.assertNotIn("sk-ant-api03-", usage_json)
         self.assertIn("[REDACTED]", usage_json)
+
+    def test_scan_events_fallback_redacts_before_clipping(self) -> None:
+        # Review6 P3-4a: _scan_events_fallback must redact BEFORE clipping to max_text_bytes
+        # so unredacted/tampered event logs cannot leak secret prefixes at the truncation boundary.
+        ev_path = os.path.join(self.tmp, "tampered_events_fallback.jsonl")
+        with open(ev_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "event": "session_update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": ("A" * 84) + " sk-ant-api03-"},
+                    }
+                },
+            }) + "\n")
+            f.write(json.dumps({
+                "event": "session_update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 trailing_overflow\n"},
+                    }
+                },
+            }) + "\n")
+            f.write(json.dumps({
+                "event": "prompt_finished",
+                "stop_reason": "err sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+            }) + "\n")
+        fb = _scan_events_fallback(ev_path, max_text_bytes=96)
+        self.assertTrue(fb["text_truncated"])
+        self.assertLessEqual(len(fb["text"].encode("utf-8")), 96)
+        self.assertNotIn("sk-ant-api", fb["text"])
+        self.assertNotIn("ABCDEFGHIJ", fb["text"])
+        self.assertIn("[REDACTED", fb["text"])
+        self.assertNotIn("sk-ant-api", fb["stop_reason"] or "")
+
+        # URL credential straddling max_text_bytes
+        ev_url_path = os.path.join(self.tmp, "tampered_events_url.jsonl")
+        with open(ev_url_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "event": "session_update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": ("B" * 74) + " https://alice:fb_url_secret_987654@example.com/x\n",
+                        },
+                    }
+                },
+            }) + "\n")
+        fb_url = _scan_events_fallback(ev_url_path, max_text_bytes=96)
+        self.assertTrue(fb_url["text_truncated"])
+        self.assertLessEqual(len(fb_url["text"].encode("utf-8")), 96)
+        self.assertNotIn("fb_url_secret", fb_url["text"])
+
+    def test_parse_bounds_and_validates_model_requested_and_agent_exit_code(self) -> None:
+        # Review6 P3-4b: parse() must type-check, redact, and bound model_requested / agent_exit_code /
+        # stop_reason / error_kind for defense in depth against tampered acp-result.json.
+        res_path = os.path.join(self.run_dir, acp_client.ACP_RESULT_FILENAME)
+
+        # 1. Wrong types (non-str model_requested, bool/str agent_exit_code) are dropped
+        for bad_rc in (True, False, "0", {"rc": 1}, [0]):
+            with open(res_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "session_id": "sess_type_check",
+                        "stop_reason": "end_turn",
+                        "final_text": "ok",
+                        "error": None,
+                        "model_requested": {"api_key": "raw-dict-secret-never-copy"},
+                        "model_applied": True,
+                        "agent_exit_code": bad_rc,
+                    },
+                    f,
+                )
+            r_bad_types = self.adapter.parse(self.run_dir)
+            assert r_bad_types.usage is not None
+            self.assertNotIn("model_requested", r_bad_types.usage)
+            self.assertNotIn("model_applied", r_bad_types.usage)
+            self.assertNotIn("agent_exit_code", r_bad_types.usage)
+            self.assertNotIn("raw-dict-secret-never-copy", json.dumps(r_bad_types.usage))
+
+        # 2. Secret + oversized strings in model_requested, stop_reason, error_kind are redacted & bounded;
+        # valid negative POSIX signal agent_exit_code (e.g. -15) is preserved.
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "session_id": "sess_bound_check",
+                    "stop_reason": "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 " + ("S" * 600),
+                    "final_text": "ok",
+                    "error": None,
+                    "error_kind": "https://user:kindpass_999@example.com/e " + ("E" * 600),
+                    "model_requested": "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 " + ("M" * 600),
+                    "model_applied": False,
+                    "agent_exit_code": -15,
+                },
+                f,
+            )
+        r_bound = self.adapter.parse(self.run_dir)
+        assert r_bound.usage is not None
+        self.assertEqual(r_bound.usage["agent_exit_code"], -15)
+        for field in ("model_requested", "stop_reason", "error_kind"):
+            val = r_bound.usage[field]
+            self.assertIsInstance(val, str)
+            self.assertLessEqual(len(val), 520, field)
+            self.assertTrue(val.endswith("...[truncated]"), field)
+            self.assertNotIn("sk-ant-api03-", val, field)
+            self.assertNotIn("kindpass_999", val, field)
+            self.assertIn("[REDACTED]", val, field)
 
     def test_probe_mocks_version_and_help_never_runs_acp(self) -> None:
         # Not installed

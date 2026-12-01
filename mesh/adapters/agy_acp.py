@@ -27,7 +27,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from mesh.adapters import vendor_stream as vs
-from mesh.core.redact import redact, redact_value
+from mesh.core.redact import StreamRedactor, redact, redact_value
 from mesh.adapters.base import (
     Adapter,
     Capability,
@@ -92,6 +92,7 @@ def _scan_events_fallback(
     }
     text_parts: List[str] = []
     text_bytes = 0
+    fb_redactor = StreamRedactor(jsonl=True)
 
     def _append_fb_text(piece: str) -> None:
         nonlocal text_bytes
@@ -109,6 +110,13 @@ def _scan_events_fallback(
                     text_parts.append(clipped)
                     text_bytes += len(clipped.encode("utf-8"))
             out["text_truncated"] = True
+
+    def _feed_fb_text(piece: str) -> None:
+        if not piece or out["text_truncated"]:
+            return
+        redacted_piece = fb_redactor.feed(piece)
+        if redacted_piece:
+            _append_fb_text(redacted_piece)
 
     try:
         fp = open_run_file_nofollow(events_path, encoding="utf-8", errors="replace")
@@ -139,11 +147,11 @@ def _scan_events_fallback(
                 if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
                     content = update.get("content")
                     if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
-                        _append_fb_text(content["text"])
+                        _feed_fb_text(content["text"])
                     elif isinstance(content, list):
                         for item in content:
                             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                                _append_fb_text(item["text"])
+                                _feed_fb_text(item["text"])
             elif etype == "permission_decision":
                 if ev.get("allowed") is True:
                     out["permission_allowed"] += 1
@@ -152,10 +160,14 @@ def _scan_events_fallback(
             elif etype == "prompt_finished":
                 sr = ev.get("stop_reason")
                 if isinstance(sr, str):
-                    out["stop_reason"] = sr
+                    out["stop_reason"] = vs.bounded(redact(sr, jsonl=True))
             elif etype == "events_truncated":
                 out["events_truncated"] = True
-    out["text"] = redact("".join(text_parts), jsonl=True)
+    if not out["text_truncated"]:
+        flushed = fb_redactor.flush()
+        if flushed:
+            _append_fb_text(flushed)
+    out["text"] = "".join(text_parts)
     return out
 
 
@@ -293,10 +305,12 @@ class AgyAcpAdapter(Adapter):
         session_id = raw_sid if is_safe_cli_token(raw_sid) else None
         raw_final_text = doc.get("final_text") if isinstance(doc.get("final_text"), str) else ""
         final_text = redact(raw_final_text, jsonl=True)
-        stop_reason = doc.get("stop_reason") if isinstance(doc.get("stop_reason"), str) else None
+        raw_stop_reason = doc.get("stop_reason") if isinstance(doc.get("stop_reason"), str) else None
+        stop_reason = vs.bounded(redact(raw_stop_reason, jsonl=True)) if raw_stop_reason is not None else None
         raw_error_msg = doc.get("error") if isinstance(doc.get("error"), str) and doc.get("error") else None
         error_msg = redact(raw_error_msg, jsonl=True) if raw_error_msg is not None else None
-        error_kind = doc.get("error_kind") if isinstance(doc.get("error_kind"), str) else None
+        raw_error_kind = doc.get("error_kind") if isinstance(doc.get("error_kind"), str) else None
+        error_kind = vs.bounded(redact(raw_error_kind, jsonl=True)) if raw_error_kind is not None else None
         raw_stderr_tail = doc.get("stderr_tail") if isinstance(doc.get("stderr_tail"), str) else ""
         stderr_tail = redact(raw_stderr_tail, jsonl=True) if raw_stderr_tail else ""
 
@@ -321,11 +335,13 @@ class AgyAcpAdapter(Adapter):
         oversized_lines = _safe_nonneg_int(doc.get("oversized_lines"), 0)
         if oversized_lines:
             usage_out["oversized_lines"] = oversized_lines
-        if doc.get("model_requested") is not None:
-            usage_out["model_requested"] = doc.get("model_requested")
+        raw_model_req = doc.get("model_requested")
+        if isinstance(raw_model_req, str) and raw_model_req:
+            usage_out["model_requested"] = vs.bounded(redact(raw_model_req, jsonl=True))
             usage_out["model_applied"] = bool(doc.get("model_applied"))
-        if doc.get("agent_exit_code") is not None:
-            usage_out["agent_exit_code"] = doc.get("agent_exit_code")
+        raw_agent_rc = doc.get("agent_exit_code")
+        if isinstance(raw_agent_rc, int) and not isinstance(raw_agent_rc, bool):
+            usage_out["agent_exit_code"] = raw_agent_rc
         if error_msg is not None:
             usage_out["error"] = vs.bounded(error_msg)
         if error_kind is not None:

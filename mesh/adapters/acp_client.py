@@ -24,6 +24,7 @@ Constraints:
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import queue
@@ -853,25 +854,43 @@ def _stderr_drainer_thread(
     buf: bytearray,
     max_bytes: int,
     lock: threading.Lock,
+    exact_values: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> None:
-    """Drain child stderr continuously so the child never blocks, keeping the trailing *max_bytes*."""
+    """Drain child stderr continuously through ``StreamRedactor``, keeping the trailing *max_bytes*."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    redactor = StreamRedactor(exact_values=exact_values, jsonl=True) if max_bytes > 0 else None
+
+    def _append_redacted(text: str) -> None:
+        if not text or max_bytes <= 0:
+            return
+        encoded = text.encode("utf-8", errors="replace")
+        with lock:
+            if len(encoded) >= max_bytes:
+                buf[:] = encoded[-max_bytes:]
+            else:
+                overflow = len(buf) + len(encoded) - max_bytes
+                if overflow > 0:
+                    del buf[:overflow]
+                buf.extend(encoded)
+
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
-                return
-            if max_bytes <= 0:
+                break
+            if redactor is None:
                 continue
-            with lock:
-                if len(chunk) >= max_bytes:
-                    buf[:] = chunk[-max_bytes:]
-                else:
-                    overflow = len(buf) + len(chunk) - max_bytes
-                    if overflow > 0:
-                        del buf[:overflow]
-                    buf.extend(chunk)
+            text = decoder.decode(chunk, final=False)
+            if text:
+                _append_redacted(redactor.feed(text))
     except OSError:
-        return
+        pass
+    finally:
+        if redactor is not None:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                _append_redacted(redactor.feed(tail))
+            _append_redacted(redactor.flush())
 
 
 def _wait_proc_exited_unreaped(
@@ -1426,6 +1445,45 @@ def run_acp_session(
         if method == "session/request_permission" and "id" in msg:
             req_id = msg["id"]
             params = msg.get("params")
+            active_session_id = result_doc["session_id"]
+            req_session_id = params.get("sessionId") if isinstance(params, dict) else None
+            if (
+                phase != "session/prompt"
+                or not isinstance(active_session_id, str)
+                or not active_session_id
+                or not isinstance(req_session_id, str)
+                or req_session_id != active_session_id
+            ):
+                raw_tc = params.get("toolCall") if isinstance(params, dict) else None
+                raw_kind = raw_tc.get("kind") if isinstance(raw_tc, dict) else None
+                kind_str = (
+                    raw_kind.strip().lower()
+                    if isinstance(raw_kind, str) and raw_kind.strip()
+                    else "unknown"
+                )
+                if phase != "session/prompt" or not isinstance(active_session_id, str) or not active_session_id:
+                    deny_reason = f"permission request outside active prompt phase ({phase}) (fail closed)"
+                else:
+                    deny_reason = "permission request sessionId mismatch (fail closed)"
+                result_doc["permission_denied"] += 1
+                _write_event({
+                    "event": "permission_decision",
+                    "kind": kind_str,
+                    "allowed": False,
+                    "option_id": None,
+                    "reason": deny_reason,
+                })
+                return _send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"outcome": {"outcome": "cancelled"}},
+                    },
+                    deadline=deadline,
+                    phase=phase,
+                    phase_timeout_s=phase_timeout_s,
+                    respect_signals=respect_signals,
+                )
             effective_params = params
             if isinstance(params, dict) and isinstance(params.get("toolCall"), dict):
                 merged_tc = _record_tool_call(tracked_tool_calls, params["toolCall"])
@@ -1520,11 +1578,13 @@ def run_acp_session(
                 msg = json.loads(line_str)
             except (ValueError, RecursionError):
                 result_doc["malformed_lines"] += 1
-                _write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
+                redacted_sample = redact(line_str, exact_values=exact_values, jsonl=True)[:200]
+                _write_event({"event": "malformed_json", "phase": phase, "sample": redacted_sample})
                 return None, f"malformed JSON from agent during {phase}", "malformed_json"
             if not isinstance(msg, dict):
                 result_doc["malformed_lines"] += 1
-                _write_event({"event": "malformed_json", "phase": phase, "sample": line_str[:200]})
+                redacted_sample = redact(line_str, exact_values=exact_values, jsonl=True)[:200]
+                _write_event({"event": "malformed_json", "phase": phase, "sample": redacted_sample})
                 return None, f"non-object JSON frame from agent during {phase}", "malformed_json"
 
             # Response matching our outstanding request?
@@ -1692,7 +1752,7 @@ def run_acp_session(
         )
         stderr_thread = threading.Thread(
             target=_stderr_drainer_thread,
-            args=(proc.stderr, stderr_buf, max_stderr_bytes, stderr_lock),
+            args=(proc.stderr, stderr_buf, max_stderr_bytes, stderr_lock, exact_values),
             daemon=True,
         )
         stdout_thread.start()
@@ -2034,8 +2094,11 @@ def run_acp_session(
             with stderr_lock:
                 stderr_snapshot = bytes(stderr_buf)
             if stderr_snapshot:
+                lead = 0
+                while lead < len(stderr_snapshot) and (stderr_snapshot[lead] & 0xC0) == 0x80:
+                    lead += 1
                 result_doc["stderr_tail"] = redact(
-                    stderr_snapshot.decode("utf-8", errors="replace"),
+                    stderr_snapshot[lead:].decode("utf-8", errors="replace"),
                     exact_values=exact_values,
                     jsonl=True,
                 )
