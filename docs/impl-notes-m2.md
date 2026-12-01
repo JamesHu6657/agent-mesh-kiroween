@@ -31,16 +31,16 @@ N1 is **not changed in M2**; N23 supersession belongs to the M3 report.
 | r1, r1b/c | vibe DeepSeek-v4.1-flash | K0 fixture, I9, git env isolation |
 | r2 | vibe DeepSeek-v4.1-flash | Actions parser and lead prompt |
 | [r2b](impl-notes-m2-r2b.md) | vibe DeepSeek-v4.1-flash | Prompt trimming/parser fixes |
-| [r2c](impl-notes-m2-r2c.md) | vibe DeepSeek-v4.1-flash | Copying, drop order, batching |
-| [r2d](impl-notes-m2-r2d.md) | vibe DeepSeek-v4.1-flash | Multibyte fixed-section caps |
-| [r2e](impl-notes-m2-r2e.md) | vibe DeepSeek-v4.1-flash | Immutable authority, byte room |
-| [r2f](impl-notes-m2-r2f.md) | vibe DeepSeek-v4.1-flash | Bounded recutting, omitted counts |
+| r2c | vibe DeepSeek-v4.1-flash | Copying, drop order, batching |
+| r2d | vibe DeepSeek-v4.1-flash | Multibyte fixed-section caps |
+| r2e | vibe DeepSeek-v4.1-flash | Immutable authority, byte room |
+| r2f | vibe DeepSeek-v4.1-flash | Bounded recutting, omitted counts |
 | r3, r3b | Quest coder | Repo intake, Q3 order, B11 |
 | r4, r4b | Quest coder | Code worktrees and submit metadata |
 | r5, r5b | Quest coder | Merge pipeline and failure atomicity |
 | r6 | Quest coder | Merge test step and termination |
 | r7, r7b | Quest coder | Recovery, P5, kill failures, A1 speed pass |
-| [r7c](impl-notes-m2-r7c.md) | Droid GPT-6.1 Sol | Isolated recovery failures |
+| r7c | Droid GPT-6.1 Sol | Isolated recovery failures |
 | r8, r8b | vibe DeepSeek-v4.1-flash | Deliver/prune/delete and scope |
 | r9, r9b/c/d | vibe; Droid claude-sonnet-5-5 (r9c); Droid GPT-6.1 Sol (r9d) | Lead turns, backoff, run-token scope |
 | r10, r10b | Droid claude-opus-5-5 | Actions, approvals, supersede, async merge |

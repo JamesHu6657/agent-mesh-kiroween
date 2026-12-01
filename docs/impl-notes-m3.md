@@ -27,7 +27,7 @@ Summary of the M3 runs: historical baseline main `8602d33` (all M3 PRs #11–#22
 | test-kdf #22 (`f4d637b`) | init/doctor hardening; cheap scrypt only in testing mode. | `mesh/core/`, doctor |
 | runtargets-race #20 (`2cefb8c`) | Two-scan rule for `run_targets`; scan→begin identity handoff; recovery handoffs. | `mesh/daemon/terminate.py`, `supervisor.py` |
 | m3-r7d PR #11 (head `d38bfed`, merge `2370129`) | Reap leaked `/tmp/mh-*` test daemons: pidfd-pinned stop, per-harness token, positional launcher argv parser, effective home. Quest final ACCEPT r7d7, Linear final ACCEPT after 4 REVISE rounds. | `scripts/coord/reap_daemons.py`, `scripts/test.sh`, `tests/helpers.py` |
-| m3-p3-cleanup PR #23 (head `0bd6e06`, merge `9c02997`) | Reap launcher no-match rows, pidfd cleanup, main guard at EOF, a1-speed notes. Coder: droid `gemini-4-carbon` on test-host. | `tests/integration/test_daemon.py`, `tests/unit/test_reap_daemons.py`, `test_runtargets_race.py`, `docs/impl-notes-m3-a1-speed.md` |
+| m3-p3-cleanup PR #23 (head `0bd6e06`, merge `9c02997`) | Reap launcher no-match rows, pidfd cleanup, main guard at EOF, a1-speed notes. Coder: droid `gemini-4-carbon` on test-host. | `tests/integration/test_daemon.py`, `tests/unit/test_reap_daemons.py`, `test_runtargets_race.py` |
 | m3-gatefix (gate review fixes, merge `a1f0301`) | Recovery adopt records the group members before returning (P1-1); merge test step scans before reaping the wrapper (`waitid` WNOWAIT, P1-2). | `mesh/daemon/recovery.py`, `supervisor.py`, `merge.py`, `tests/unit/test_m3_gatefix.py` |
 
 ## 2. Decisions
