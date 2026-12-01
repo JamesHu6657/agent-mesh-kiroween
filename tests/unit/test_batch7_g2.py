@@ -130,8 +130,10 @@ def _is_pid_dead(pid: int, st: int, proc: Optional[subprocess.Popen] = None) -> 
 
 
 class _Batch7G2Base(unittest.TestCase):
+    _home_prefix: str = "mh-b7g2-"
+
     def setUp(self) -> None:
-        self.home = tempfile.mkdtemp(prefix="mh-b7g2-", dir=temp_root())
+        self.home = tempfile.mkdtemp(prefix=self._home_prefix, dir=temp_root())
         self.addCleanup(shutil.rmtree, self.home, True)
         for sub in ("logs", "run", "runs", "workspaces"):
             os.makedirs(os.path.join(self.home, sub), mode=0o700, exist_ok=True)

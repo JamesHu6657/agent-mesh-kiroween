@@ -1,15 +1,11 @@
 """Unit/DB/supervisor/recovery/authz regression tests for batch7 PR #43 review findings (r1)."""
 
-import asyncio
 import json
 import os
 import select
-import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from typing import Any, Dict, Optional
@@ -18,251 +14,25 @@ import mesh.constants as c
 from mesh.core.auth import generate_run_token
 from mesh.core.authz import check_authz
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
-from mesh.core.events import record_event
-from mesh.core.proc import get_proc_stat, is_tgid_alive
-from mesh.daemon import children, recovery, supervisor, terminate
+from mesh.core.db import transaction
+from mesh.core.proc import get_proc_stat
+from mesh.daemon import recovery, supervisor, terminate
 from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.handlers.project import handle_project_cancel
 from mesh.daemon.handlers.run import handle_run_release
 from mesh.daemon.handlers.task import handle_task_reject
 from mesh.daemon.server import DaemonServer
 from mesh.errors import MeshError
-from mesh.platform.paths import temp_root
+from tests.unit.test_batch7_g2 import _Batch7G2Base, _is_pid_dead, _wait_until
 
 # Tests spawn real child processes and scan real /proc: hold host-wide /proc lock shared.
 MESH_PROC_LOCK = "shared"
 
-_GROUP_SPAWN = (
-    "import os, signal, sys\n"
-    "mode = sys.argv[1]\n"
-    "pid = os.fork()\n"
-    "if pid == 0:\n"
-    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "    if mode == 'strip':\n"
-    "        os.execve(sys.executable, [sys.executable, '-c',\n"
-    "            'import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
-    "            'os.write(1, b\"%d\\\\n\" % os.getpid()); r, w = os.pipe(); os.read(r, 1)'], {})\n"
-    "    os.write(1, b'%d\\n' % os.getpid())\n"
-    "    r, w = os.pipe()\n"
-    "    os.read(r, 1)\n"
-    "    os._exit(0)\n"
-    "sys.stdin.read()\n"
-)
 
-
-def _wait_until(pred, timeout: float = 10.0, step: float = 0.03) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return bool(pred())
-
-
-def _read_line_bounded(proc: subprocess.Popen, timeout: float = 10.0) -> str:
-    assert proc.stdout is not None
-    fd = proc.stdout.fileno()
-    deadline = time.monotonic() + timeout
-    buf = b""
-    while b"\n" not in buf:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
-            break
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        buf += chunk
-    if b"\n" in buf:
-        return buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-    try:
-        proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-    raise AssertionError(f"child pid {proc.pid}: no readiness line within {timeout:g}s (got {buf!r})")
-
-
-def _reap_if_child(pid: int, st: int, proc: Optional[subprocess.Popen] = None) -> None:
-    if proc is not None:
-        try:
-            proc.poll()
-        except Exception:
-            pass
-        return
-    info = get_proc_stat(pid)
-    if info is not None and int(info["starttime"]) == int(st) and int(info["ppid"]) == os.getpid():
-        try:
-            os.waitpid(pid, os.WNOHANG)
-        except (ChildProcessError, OSError):
-            pass
-
-
-def _is_pid_dead(pid: int, st: int, proc: Optional[subprocess.Popen] = None) -> bool:
-    _reap_if_child(pid, st, proc)
-    info = get_proc_stat(pid)
-    if info is None or int(info["starttime"]) != int(st):
-        return True
-    return info["state"] in ("Z", "X") and not is_tgid_alive(pid, info)
-
-
-class TestBatch7PR43R1Unit(unittest.TestCase):
+class TestBatch7PR43R1Unit(_Batch7G2Base):
     """Focused unit tests for PR #43 review findings (P1-1, P1-3, P2-1, P2-2)."""
 
-    def setUp(self) -> None:
-        self.home = tempfile.mkdtemp(prefix="mh-pr43r1-u-", dir=temp_root())
-        self.addCleanup(shutil.rmtree, self.home, True)
-        for sub in ("logs", "run", "runs", "workspaces"):
-            os.makedirs(os.path.join(self.home, sub), mode=0o700, exist_ok=True)
-        self.conn = init_db(os.path.join(self.home, "mesh.db"))
-        self.conn.row_factory = sqlite3.Row
-        self.addCleanup(self.conn.close)
-        self._reset_globals()
-        self.addCleanup(self._reset_globals)
-        self._seed_base()
-
-    def _reset_globals(self) -> None:
-        supervisor._evict_seen(set())
-        supervisor._SEEN_EVENT_PENDING.clear()
-        supervisor._SEEN_EVENT_DONE.clear()
-        supervisor._SEEN_PERSISTED.clear()
-        supervisor._SEEN_HOLD_TOKEN.clear()
-        supervisor._CLEAR.clear()
-        supervisor._SPAWN_ABORTS.clear()
-        supervisor._WRAPPERS.clear()
-        recovery.DEFERRED.clear()
-        for rid in list(terminate.active()):
-            terminate.forget(rid)
-
-    def _seed_base(self) -> None:
-        now = now_iso_utc()
-        with transaction(self.conn):
-            self.conn.execute(
-                "INSERT INTO boots (id, pid, started_at, crashed) VALUES ('boot_cur', ?, ?, 0);",
-                (os.getpid(), now),
-            )
-            self.conn.execute(
-                "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-                (now,),
-            )
-            self.conn.execute(
-                "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_1', 'agent', 'worker', ?);",
-                (now,),
-            )
-            self.conn.execute(
-                "INSERT INTO agents (id, adapter, delivery, can_lead, default_profile, max_unapproved_profile, "
-                "default_model, allowed_models_json, max_concurrency, created_at, updated_at) "
-                "VALUES ('agt_1', 'fake', 'launch', 1, 'edit', 'dev', 'model-a', '[\"model-a\",\"model-b\"]', 2, ?, ?);",
-                (now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO projects (id, name, goal, status, created_by, created_via, created_at, updated_at) "
-                "VALUES ('prj_1', 'Proj', 'Goal', 'active', 'usr_1', 'direct', ?, ?);",
-                (now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-                "VALUES ('lead_1', 'prj_1', 'agt_1', 'usr_1', 'direct', ?);",
-                (now,),
-            )
-            self.conn.execute(
-                "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES ('kill.grace_s', '1', ?, 'usr_1');",
-                (now,),
-            )
-            record_event(
-                conn=self.conn,
-                type_="project.created",
-                actor_id="usr_1",
-                actor_kind="user",
-                via="direct",
-                project_id="prj_1",
-            )
-            self.conn.execute("DELETE FROM outbox;")
-
-    def _spawn_detached_group(self, run_id: str, keep_env: bool) -> Dict[str, Any]:
-        env = {"MESH_RUN_ID": run_id} if keep_env else {}
-        mode = "keep" if keep_env else "strip"
-        leader = subprocess.Popen(
-            [sys.executable, "-c", _GROUP_SPAWN, mode],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=env,
-        )
-        assert leader.stdout is not None and leader.stdin is not None
-        member_pid = int(_read_line_bounded(leader))
-        try:
-            leader.stdout.close()
-        except OSError:
-            pass
-        leader_stat = get_proc_stat(leader.pid)
-        member_stat = get_proc_stat(member_pid)
-        assert leader_stat is not None and member_stat is not None
-        leader_st = int(leader_stat["starttime"])
-        member_st = int(member_stat["starttime"])
-
-        def _cleanup() -> None:
-            for pid, st in ((member_pid, member_st), (leader.pid, leader_st)):
-                info = get_proc_stat(pid)
-                if info is not None and int(info["starttime"]) == st and info["state"] not in ("Z", "X"):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-            for pipe in (leader.stdin, leader.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-            try:
-                leader.wait(timeout=5)
-            except Exception:
-                pass
-            _wait_until(
-                lambda: _is_pid_dead(leader.pid, leader_st, leader) and _is_pid_dead(member_pid, member_st),
-                timeout=5.0,
-            )
-
-        self.addCleanup(_cleanup)
-        return {
-            "leader_proc": leader,
-            "wrapper_pid": leader.pid,
-            "pgid": leader.pid,
-            "wrapper_st": leader_st,
-            "member_pid": member_pid,
-            "member_st": member_st,
-        }
-
-    def _stop_group_leader(self, grp: Dict[str, Any]) -> None:
-        leader: subprocess.Popen = grp["leader_proc"]
-        for pipe in (leader.stdin, leader.stdout):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-        leader.wait(timeout=5)
-        self.assertTrue(
-            _wait_until(lambda: _is_pid_dead(grp["wrapper_pid"], grp["wrapper_st"], leader), timeout=5.0),
-            f"leader {grp['wrapper_pid']} did not exit",
-        )
-
-    def _kill_pid(self, pid: int, st: int) -> None:
-        info = get_proc_stat(pid)
-        if info is not None and int(info["starttime"]) == st and info["state"] not in ("Z", "X"):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        self.assertTrue(_wait_until(lambda: _is_pid_dead(pid, st), timeout=5.0), f"pid {pid} did not die")
+    _home_prefix = "mh-pr43r1-u-"
 
     def _make_lead_turn_run(
         self,
