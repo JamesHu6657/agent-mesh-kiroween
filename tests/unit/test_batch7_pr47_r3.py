@@ -16,20 +16,11 @@ else:
     fcntl = None  # type: ignore[assignment]
 
 from tests import run_tier
+from tests.unit.test_batch7_g6 import ROOT, flock_held, write_text as _write
 from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT, STUB as WORKER_STUB
 
 # Worker tests inspect /proc; coordinate with other /proc-scanning unit modules.
 MESH_PROC_LOCK = "shared"
-
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-def _write(path, content, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    if mode is not None:
-        os.chmod(path, mode)
 
 
 def _supports_leader_zombie():
@@ -106,15 +97,7 @@ def _leader_zombie_cmd(lockf, pidf, readyf, ignore_term=False):
 
 
 def _is_flock_held(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
-        except BlockingIOError:
-            return True
-    finally:
-        os.close(fd)
+    return flock_held(path, create=True)
 
 
 def _wait_for_leader_zombie(pidf, timeout=5.0):

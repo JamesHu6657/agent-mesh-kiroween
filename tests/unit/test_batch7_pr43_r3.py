@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -20,30 +19,11 @@ from mesh.daemon.handlers.agent import handle_agent_create, handle_agent_update
 from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.handlers.task import handle_task_start
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
-def _make_ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: Dict[str, Any],
-    *,
-    principal: Optional[Dict[str, Any]] = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-    request_id: str = "req_r3",
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal=principal or {"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind=actor_kind,
-        via=via,
-        request_id=request_id,
-        home=home,
-        cmd=cmd,
-        args=args,
-        testing_mode=True,
-    )
+def _make_ctx(*args: Any, request_id: str = "req_r3", **kwargs: Any) -> HandlerContext:
+    return make_test_ctx(*args, request_id=request_id, **kwargs)
 
 
 class TestBatch7PR43R3Unit(unittest.TestCase):

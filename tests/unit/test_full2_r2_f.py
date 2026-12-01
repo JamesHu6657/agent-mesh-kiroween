@@ -33,6 +33,7 @@ from mesh.daemon.handlers.project import handle_project_create
 from mesh.daemon.handlers.task import handle_task_start
 from mesh.daemon.scheduler import check_queued_tasks_t6
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
 PASS = "correct-horse-battery-staple"
@@ -47,18 +48,7 @@ def _audit_ctx(
 ) -> HandlerContext:
     user_row = conn.execute("SELECT id FROM principals WHERE kind = 'user' LIMIT 1;").fetchone()
     uid = user_row["id"] if user_row else "user"
-    return HandlerContext(
-        conn=conn,
-        principal={"id": uid, "name": "user", "kind": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id=generate_id("req"),
-        home=home,
-        cmd=cmd,
-        args=args or {},
-        k_user=k_user,
-        testing_mode=True,
-    )
+    return make_test_ctx(conn, home, cmd, args or {}, principal_id=uid, request_id=generate_id("req"), k_user=k_user)
 
 
 def _derive_k_user(conn: sqlite3.Connection, passphrase: str = PASS) -> bytes:

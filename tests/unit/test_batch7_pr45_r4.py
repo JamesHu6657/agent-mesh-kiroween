@@ -15,7 +15,7 @@ import mesh.constants as c
 from mesh.core import gitops
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.invariants import check_i7_event_hash_chain, check_i8_cancelling_and_leases
 from mesh.daemon import merge, recovery
 from mesh.daemon.handlers import run as run_handlers
@@ -29,7 +29,13 @@ from mesh.daemon.handlers.run import (
 )
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds, restore_accessible_for_test, set_inaccessible_for_test
+from tests.helpers import (
+    fake_peer_creds,
+    make_test_ctx,
+    restore_accessible_for_test,
+    set_inaccessible_for_test,
+    setup_home_and_db,
+)
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -37,74 +43,19 @@ MESH_PROC_LOCK = "shared"
 
 
 def _setup_home_and_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    os.makedirs(home, mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(home, "workspaces"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(home, "run"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(home, "runs"), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    now = "2026-01-01T00:00:00.000Z"
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, created_at, updated_at) "
-            "VALUES ('agt_lead', 'none', 'inbox', 1, '[\"intake\"]', 2, ?, ?);",
-            (now, now),
-        )
-        conn.execute(
-            "INSERT INTO projects (id, name, goal, status, created_by, created_via, created_at, updated_at) "
-            "VALUES ('prj_1', 'P', 'G', 'active', 'usr_1', 'direct', ?, ?);",
-            (now, now),
-        )
-        conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('lead_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', ?);",
-            (now,),
-        )
-    return home, conn
-
-
-def _ctx(
-    conn,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal_id: str = "usr_1",
-    actor_kind: str = "user",
-    via: str = "direct",
-    k_user=None,
-    approval: str = None,
-    testing_mode: bool = True,
-    dry_run: bool = False,
-    request_id: str = "req_r4",
-    idempotency: dict = None,
-) -> HandlerContext:
-    pname = "user" if actor_kind == "user" else "lead1"
-    ctx = HandlerContext(
-        conn=conn,
-        principal={"id": principal_id, "kind": actor_kind, "name": pname},
-        actor_kind=actor_kind,
-        via=via,
-        request_id=request_id,
-        home=home,
-        cmd=cmd,
-        args=args,
-        dry_run=dry_run,
-        k_user=k_user,
-        testing_mode=testing_mode,
-        approval=approval,
+    return setup_home_and_db(
+        tmp,
+        agents=[{"id": "agt_lead", "name": "lead1", "can_lead": 1, "max_concurrency": 2}],
+        project={"id": "prj_1", "name": "P", "goal": "G"},
+        lead_assignment=("lead_1", "prj_1", "agt_lead"),
     )
-    if idempotency is not None:
-        ctx.idempotency = idempotency  # type: ignore[attr-defined]
-    return ctx
+
+
+def _ctx(*args, actor_kind: str = "user", request_id: str = "req_r4", **kwargs) -> HandlerContext:
+    return make_test_ctx(
+        *args, actor_kind=actor_kind, principal_name="user" if actor_kind == "user" else "lead1",
+        request_id=request_id, **kwargs,
+    )
 
 
 class _MergeFixtureBase(unittest.TestCase):

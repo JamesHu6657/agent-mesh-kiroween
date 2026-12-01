@@ -22,6 +22,8 @@ if sys.platform != "win32":
 else:
     fcntl = None  # type: ignore[assignment]
 
+from tests.helpers import wait_until
+from tests.unit.test_batch7_g6 import flock_held as _flock_held, write_text as _write
 from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT, STUB as WORKER_STUB
 
 # The worker spawns many short-lived processes (sleep/ps/subshells) in its own session; a
@@ -30,26 +32,7 @@ from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT, STUB as WO
 MESH_PROC_LOCK = "exclusive"
 
 
-def _write(path, content, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-    if mode is not None:
-        os.chmod(path, mode)
-
-
-def _flock_held(path):
-    fd = os.open(path, os.O_RDWR)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
-
-
-def _env(tmp, poll=True):
+def _env(tmp, poll=True, grace_s="1"):
     os.makedirs(os.path.join(tmp, "ws"), mode=0o700)
     stub = os.path.join(tmp, "mesh")
     body = WORKER_STUB
@@ -64,16 +47,11 @@ def _env(tmp, poll=True):
     _write(tok, "tok\n", 0o600)
     _write(os.path.join(tmp, "hb-every"), "0")
     return dict(os.environ, MESH_BIN=stub, MESH_TOKEN_FILE=tok, STUB_DIR=tmp,
-                WAIT_TIMEOUT="1s", WAIT_ROUNDS="1", KILL_GRACE_S="1")
+                WAIT_TIMEOUT="1s", WAIT_ROUNDS="1", KILL_GRACE_S=str(grace_s))
 
 
 def _wait_file(path, timeout=6.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if os.path.exists(path):
-            return True
-        time.sleep(0.02)
-    return False
+    return wait_until(lambda: os.path.exists(path), timeout=timeout, step=0.02)
 
 
 def _run_until(proc, timeout):

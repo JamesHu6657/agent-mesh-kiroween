@@ -20,7 +20,7 @@ from mesh.core import gitops, repos
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.auth import generate_agent_token
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.events import record_event
 from mesh.core.ids import generate_id
 from mesh.daemon import recovery
@@ -32,7 +32,7 @@ from mesh.daemon.server import DaemonServer, dispatch_internal_request
 from mesh.errors import MeshError
 from mesh.platform.paths import temp_root
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, make_test_ctx, setup_home_and_db
 
 
 def _setup_home_and_repo(tmp: str, fixture: GitFixture):
@@ -43,71 +43,40 @@ def _setup_home_and_repo(tmp: str, fixture: GitFixture):
     base_sha = fixture.head(repo, "main")
     ws_root = os.path.realpath(os.path.join(home, "workspaces"))
     integ_info = repos.setup_integration(repo, "prj_1", base_sha, ws_root)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    now = now_iso_utc()
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-            (now,),
-        )
-        for aid, aname, can_lead, caps in (
-            ("agt_lead", "lead1", 1, "[]"),
-            ("agt_lead2", "lead2", 1, "[]"),
-            ("agt_other", "other", 1, "[]"),
-            ("agt_plain", "plain", 0, "[]"),
-        ):
-            conn.execute(
-                "INSERT INTO principals (id, kind, name, created_at) VALUES (?, 'agent', ?, ?);",
-                (aid, aname, now),
+    home, conn = setup_home_and_db(
+        tmp,
+        subdirs=("run", "logs", "runs", "merges", "workspaces"),
+        ts=None,
+        agents=[
+            {"id": aid, "name": aname, "can_lead": can_lead, "capabilities_json": "[]"}
+            for aid, aname, can_lead in (
+                ("agt_lead", "lead1", 1),
+                ("agt_lead2", "lead2", 1),
+                ("agt_other", "other", 1),
+                ("agt_plain", "plain", 0),
             )
-            conn.execute(
-                "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-                "default_profile, created_at, updated_at) VALUES (?, 'none', 'inbox', ?, ?, 1, 'edit', ?, ?);",
-                (aid, can_lead, caps, now, now),
-            )
-        conn.execute(
-            "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, integration_branch, "
-            "base_commit, created_by, created_via, version, created_at, updated_at) "
-            "VALUES ('prj_1', 'P1', 'goal', 'active', ?, 'main', ?, ?, 'usr_1', 'direct', 1, ?, ?);",
-            (repo, integ_info["integration_branch"], base_sha, now, now),
-        )
-        conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('asg_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', ?);",
-            (now,),
-        )
+        ],
+        project={
+            "id": "prj_1",
+            "name": "P1",
+            "goal": "goal",
+            "repo_path": repo,
+            "base_branch": "main",
+            "integration_branch": integ_info["integration_branch"],
+            "base_commit": base_sha,
+        },
+        lead_assignment=("asg_1", "prj_1", "agt_lead"),
+    )
     return home, conn, repo, base_sha, integ_info
 
 
-def _ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal: dict | None = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-    approval: str | None = None,
-    request_id: str = "req_r3c",
-    k_user: bytes | None = b"\x04" * 32,
-    dry_run: bool = False,
-) -> HandlerContext:
+def _ctx(*args, principal: dict | None = None, actor_kind: str = "user",
+         request_id: str = "req_r3c", k_user: bytes | None = b"\x04" * 32, **kwargs) -> HandlerContext:
     p = principal or ({"id": "usr_1", "kind": "user", "name": "user"} if actor_kind == "user"
                       else {"id": "agt_lead", "kind": "agent", "name": "lead1", "capabilities": []})
-    return HandlerContext(
-        conn=conn,
-        principal=p,
-        actor_kind=actor_kind,
-        via=via,
-        request_id=request_id,
-        home=home,
-        cmd=cmd,
-        args=args,
-        approval=approval,
-        k_user=k_user if actor_kind == "user" else None,
-        dry_run=dry_run,
-        testing_mode=True,
+    return make_test_ctx(
+        *args, principal=p, actor_kind=actor_kind, request_id=request_id,
+        k_user=k_user if actor_kind == "user" else None, **kwargs,
     )
 
 

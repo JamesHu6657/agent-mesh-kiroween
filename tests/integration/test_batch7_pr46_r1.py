@@ -14,7 +14,7 @@ from mesh.adapters import evidence, smoke_schema
 from mesh.core.invariants import check_invariants
 from mesh.platform import ipc as plat_ipc, perms as plat_perms
 from tests import tierlib
-from tests.helpers import MeshHarness
+from tests.helpers import MeshHarness, raw_socket_call as _raw_socket_call
 from tests.stubs import _write_python_stub, create_test_stubs
 
 
@@ -43,19 +43,6 @@ if args[:2] == ["chat", "--no-interactive"]:
     sys.exit(1)
 sys.exit(99)
 """
-
-
-def _raw_socket_call(sock_path: str, payload: dict) -> dict:
-    with plat_ipc.connect_endpoint(sock_path, timeout=10.0) as s:
-        s.settimeout(10.0)
-        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-    return json.loads(buf.decode("utf-8").splitlines()[0])
 
 
 class TestBatch7Pr46R1Integration(unittest.TestCase):

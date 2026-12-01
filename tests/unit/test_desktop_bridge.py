@@ -1663,7 +1663,6 @@ class TestDesktopBridgeSecurityAndLifecycleRegressions(unittest.TestCase):
         self.assertFalse(resize_detached["ok"])
         self.assertEqual(resize_detached["error"]["code"], c.INTERNAL_ERROR)
         self.assertFalse(hasattr(api, "_window"))
-        self.assertFalse(hasattr(api, "_set_window_maximized"))
         self.assertFalse(hasattr(api, "_on_window_shown"))
         self.assertFalse(hasattr(api, "_on_window_resized"))
         self.assertFalse(hasattr(api, "_on_window_maximized"))
@@ -1750,7 +1749,7 @@ class TestDesktopBridgeSecurityAndLifecycleRegressions(unittest.TestCase):
         self.assertEqual(win.actions, ["maximize", "restore", "maximize", "restore"])
 
         # Native maximized/restored events keep internal state synchronized
-        bridge._set_window_maximized(True)
+        bridge._on_window_maximized()
         res_after_event = api.window_toggle_maximize()
         self.assertTrue(res_after_event["ok"])
         self.assertFalse(res_after_event["data"]["maximized"])
@@ -1939,7 +1938,7 @@ class TestDesktopBridgeSecurityAndLifecycleRegressions(unittest.TestCase):
                 self.assertEqual(bridge._window_restore_bounds, expected_init)
 
                 # Native maximized event while bridge-maximized must NOT overwrite restore bounds
-                bridge._set_window_maximized(True)
+                bridge._on_window_maximized()
                 self.assertEqual(bridge._window_restore_bounds, expected_init)
 
                 # Step B: Minimize -> simulate taskbar restore firing window.events.restored
@@ -2072,7 +2071,7 @@ class TestDesktopBridgeSecurityAndLifecycleRegressions(unittest.TestCase):
         api = DesktopJsApi(bridge)
         win = _ResizableWindow()
         bridge.attach_window(win)
-        bridge._set_window_maximized(True)
+        bridge._on_window_maximized()
 
         # 1. SE drag below min_size clamps to (1040, 680) without moving origin and clears maximized state
         res_se = api.window_resize(800, 500, "se")

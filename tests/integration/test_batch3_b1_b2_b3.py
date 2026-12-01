@@ -42,14 +42,7 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
             td.cleanup()
 
     def _rpc_user(self, cmd: str, args: dict | None = None) -> dict:
-        return self.client.send_request(
-            {
-                "v": 1,
-                "cmd": cmd,
-                "args": args or {},
-                "auth": {"type": "user", "passphrase": self.harness.passphrase},
-            }
-        )
+        return self.harness.rpc_user(self.client, cmd, args)
 
     def _rpc_token(
         self,
@@ -59,16 +52,14 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
         *,
         relayed: bool = False,
     ) -> dict:
-        req: dict = {
-            "v": 1,
-            "cmd": cmd,
-            "args": args or {},
-            "auth": {"type": "token", "token": token},
-        }
-        if relayed:
-            req["relayed"] = True
-            req["user_statement"] = "User asked me to do this"
-        return self.client.send_request(req)
+        return self.harness.rpc_token(
+            self.client,
+            token,
+            cmd,
+            args,
+            relayed=relayed,
+            user_statement="User asked me to do this",
+        )
 
     def _create_agent(
         self,
@@ -81,24 +72,20 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
         default_profile: str = "edit",
         allowed_models: list[str] | None = None,
     ) -> str:
-        res = self._rpc_user(
-            "agent.create",
-            {
-                "name": name,
-                "adapter": adapter,
-                "delivery": delivery,
-                "can_lead": can_lead,
-                "max_concurrency": 2,
-                "default_profile": default_profile,
-                "max_unapproved_profile": "dev",
-                "capabilities": capabilities if capabilities is not None else ["intake"],
-                "allowed_models": allowed_models if allowed_models is not None else (["fake-model"] if delivery == "launch" else []),
-            },
+        return self.harness.create_agent(
+            name,
+            adapter=adapter,
+            delivery=delivery,
+            can_lead=can_lead,
+            capabilities=capabilities if capabilities is not None else ["intake"],
+            allowed_models=allowed_models,
+            default_profile=default_profile,
+            max_unapproved_profile="dev",
+            max_concurrency=2,
+            use_setup_cli=True,
+            default_launch_models=(["fake-model"], None),
+            token_ttl="1h",
         )
-        self.assertTrue(res.get("ok"), f"agent.create {name} failed: {res}")
-        tok = self._rpc_user("agent.token.issue", {"name": name, "ttl": "1h"})
-        self.assertTrue(tok.get("ok"), f"token issue failed: {tok}")
-        return tok["data"]["token"]
 
     def _verify_audit(self) -> None:
         res = self._rpc_user("audit.verify")

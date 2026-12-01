@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import socket
-import sqlite3
 import tempfile
 import threading
 import unittest
@@ -28,34 +27,11 @@ from mesh.daemon.handlers.task import handle_task_close
 from mesh.daemon.server import DaemonServer, dispatch_internal_request
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, make_test_ctx
 
 
-def _make_ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal: dict | None = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-    approval: str | None = None,
-    k_user: bytes | None = b"k" * 32,
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal=principal or {"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind=actor_kind,
-        via=via,
-        request_id="req_full2_r3_a",
-        home=home,
-        cmd=cmd,
-        args=args,
-        approval=approval,
-        k_user=k_user,
-        testing_mode=True,
-    )
+def _make_ctx(*args, k_user: bytes | None = b"k" * 32, **kwargs) -> HandlerContext:
+    return make_test_ctx(*args, request_id="req_full2_r3_a", k_user=k_user, **kwargs)
 
 
 async def _send_req(srv: DaemonServer, payload: dict) -> dict:
@@ -80,8 +56,11 @@ async def _send_req(srv: DaemonServer, payload: dict) -> dict:
 
 
 class _GitRepoTestBase(unittest.TestCase):
+    _tmp_prefix: str = "mh-r3-a-"
+    _repo_name: str = "R3A"
+
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="mh-r3-a-")
+        self.tmp = tempfile.mkdtemp(prefix=self._tmp_prefix)
         for sub in ("run", "runs", "workspaces", "logs"):
             os.makedirs(os.path.join(self.tmp, sub), mode=0o700, exist_ok=True)
         self.fixture = GitFixture()
@@ -92,7 +71,7 @@ class _GitRepoTestBase(unittest.TestCase):
             del os.environ[k]
         os.environ.update(self.fixture.git_env_vars())
 
-        self.repo = self.fixture.make_k0("R3A")
+        self.repo = self.fixture.make_k0(self._repo_name)
         self.base_sha = self.fixture.head(self.repo, "main")
         self.integ = "mesh/prj_1/integration"
         self.fixture.git(self.repo, "branch", self.integ, "main")

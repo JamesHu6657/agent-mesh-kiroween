@@ -7,70 +7,15 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.test_batch7_g6 import (
+    GIT_ENV,
+    ROOT,
+    grep_secret_pattern as _grep_secret_pattern,
+    make_script_repo as _make_coord_repo,
+    run_git as _git,
+    write_text as _write,
+)
 from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT, STUB as WORKER_STUB
-
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GIT_ENV = {
-    "GIT_AUTHOR_NAME": "Test",
-    "GIT_AUTHOR_EMAIL": "t@t.com",
-    "GIT_COMMITTER_NAME": "Test",
-    "GIT_COMMITTER_EMAIL": "t@t.com",
-}
-
-
-def _git(cwd, *args, check=True, env_extra=None):
-    env = dict(os.environ, **GIT_ENV)
-    if env_extra:
-        env.update(env_extra)
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=check,
-    )
-
-
-def _write(path, content, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    if mode is not None:
-        os.chmod(path, mode)
-
-
-def _make_coord_repo(tmp):
-    repo = os.path.join(tmp, "repo")
-    shutil.copytree(
-        os.path.join(ROOT, "scripts", "coord"),
-        os.path.join(repo, "scripts", "coord"),
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    shutil.copytree(
-        os.path.join(ROOT, ".kiro", "hooks", "scripts"),
-        os.path.join(repo, ".kiro", "hooks", "scripts"),
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    fake_gl = os.path.join(tmp, "fake-gitleaks")
-    _write(fake_gl, "#!/bin/sh\nexit 0\n", 0o755)
-    _git(repo, "init", "-q", "-b", "main")
-    _write(os.path.join(repo, "README.md"), "init\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "init")
-    return repo, fake_gl
-
-
-def _grep_secret_pattern(lines):
-    pat_file = os.path.join(ROOT, "scripts", "coord", "secret-pattern.sh")
-    proc = subprocess.run(
-        ["bash", "-c", '. "$1"; grep -E "$P" || true', "_", pat_file],
-        input="\n".join(lines) + "\n",
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.splitlines()
 
 
 class TestFinding1RunTierTopLevelAndImportError(unittest.TestCase):

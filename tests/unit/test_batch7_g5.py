@@ -30,7 +30,7 @@ from mesh.cli.commands import setup as setup_cli
 from mesh.cli.commands import task as task_cli
 from mesh.cli.main import main as cli_main
 from mesh.client import MeshClient
-from mesh.core.db import connect, init_db, transaction
+from mesh.core.db import connect, transaction
 from mesh.core.invariants import check_invariants
 from mesh.daemon.handlers.adapter import handle_adapter_probe
 from mesh.daemon.handlers.agent import handle_agent_create
@@ -38,35 +38,19 @@ from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.supervisor import _vendor_nonzero_failure
 from mesh.errors import MeshError
 from tests import tierlib
+from tests.helpers import make_test_ctx, setup_home_and_db
 from tests.smoke import harness
 from tests.smoke import reevaluate as ev
 
 
 def _user_ctx(conn, home: str, cmd: str, args: dict, *, testing_mode: bool = True) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal={"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id="req_unit_g5",
-        home=home,
-        cmd=cmd,
-        args=args,
-        testing_mode=testing_mode,
-        credential_id="cred_1",
+    return make_test_ctx(
+        conn, home, cmd, args, request_id="req_unit_g5", testing_mode=testing_mode, credential_id="cred_1"
     )
 
 
 def _setup_home_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    os.makedirs(home, mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) "
-            "VALUES ('usr_1', 'user', 'user', '2026-01-01T00:00:00.000Z');"
-        )
-    return home, conn
+    return setup_home_and_db(tmp, subdirs=())
 
 
 class TestBatch7G5Unit(unittest.TestCase):

@@ -16,7 +16,7 @@ import mesh.constants as c
 from mesh.cli.render import render_text
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc, parse_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.ids import generate_id
 from mesh.core.leases import get_lease_ttl_s
 from mesh.core.settings import (
@@ -28,7 +28,7 @@ from mesh.core.settings import (
     validate_setting,
 )
 from mesh.daemon import merge as merge_mod
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, make_test_ctx, setup_home_and_db
 from mesh.daemon import scheduler as scheduler_mod
 from mesh.daemon.handlers.base import Effect, HandlerContext
 from mesh.daemon.handlers.dep import handle_dep_add, handle_dep_remove
@@ -48,46 +48,17 @@ from mesh.errors import MeshError
 
 
 def _setup_home_and_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    os.makedirs(home, mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(home, "workspaces"), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', '2026-01-01T00:00:00.000Z');"
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) "
-            "VALUES ('agt_lead', 'agent', 'lead1', '2026-01-01T00:00:00.000Z');"
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, created_at, updated_at) "
-            "VALUES ('agt_lead', 'none', 'inbox', 1, '[\"intake\"]', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');"
-        )
-        conn.execute(
-            "INSERT INTO projects (id, name, goal, status, created_by, created_via, created_at, updated_at) "
-            "VALUES ('prj_1', 'P1', 'G1', 'active', 'usr_1', 'user', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');"
-        )
-        conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('la_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', '2026-01-01T00:00:00.000Z');"
-        )
-    return home, conn
+    return setup_home_and_db(
+        tmp,
+        subdirs=("workspaces",),
+        agents=[{"id": "agt_lead", "name": "lead1", "can_lead": 1}],
+        project={"id": "prj_1", "name": "P1", "goal": "G1", "created_via": "user"},
+        lead_assignment=("la_1", "prj_1", "agt_lead"),
+    )
 
 
 def _user_ctx(conn: sqlite3.Connection, home: str, cmd: str, args: dict, *, dry_run: bool = False, testing_mode: bool = False) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal={"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id="req_test",
-        home=home,
-        cmd=cmd,
-        args=args,
-        dry_run=dry_run,
-        testing_mode=testing_mode,
-    )
+    return make_test_ctx(conn, home, cmd, args, dry_run=dry_run, testing_mode=testing_mode)
 
 
 def _git(cwd: str, *args: str) -> subprocess.CompletedProcess:

@@ -14,34 +14,8 @@ from tests.helpers import MeshHarness
 from tests.stubs import create_test_stubs
 
 
-def create_agent(
-    harness: MeshHarness,
-    name: str,
-    adapter: str = "none",
-    delivery: str = "inbox",
-    can_lead: bool = False,
-    capabilities=None,
-    max_concurrency: int = 1,
-) -> str:
-    args = [
-        "agent", "create",
-        "--name", name,
-        "--adapter", adapter,
-        "--delivery", delivery,
-        "--max-concurrency", str(max_concurrency),
-    ]
-    if can_lead:
-        args.append("--can-lead")
-    if capabilities:
-        for cap in capabilities:
-            args.extend(["--capability", cap])
-
-    rc, resp = harness.cli(*args, user=True)
-    assert rc == 0, f"agent create {name} failed: {resp}"
-
-    rc_tok, tok_resp = harness.cli("agent", "token", "issue", name, user=True)
-    assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
-    return tok_resp["data"]["token"]
+def create_agent(harness: MeshHarness, *args, **kwargs) -> str:
+    return harness.create_agent(*args, default_launch_models=None, **kwargs)
 
 
 class TestSubmitCliDeliverableSummary(unittest.TestCase):

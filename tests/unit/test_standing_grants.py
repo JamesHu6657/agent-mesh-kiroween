@@ -1084,17 +1084,9 @@ class TestStandingGrantsUnit(unittest.TestCase):
             )
 
         def _user_ctx(cmd: str, args: dict) -> HandlerContext:
-            return HandlerContext(
-                conn=self.conn,
-                principal={"id": "usr_1", "kind": "user", "name": "user"},
-                actor_kind="user",
-                via="direct",
-                request_id="req_r5",
-                home=self.tmp.name,
-                cmd=cmd,
-                args=args,
-                k_user=self.k_user,
-                testing_mode=True,
+            from tests.helpers import make_test_ctx
+            return make_test_ctx(
+                self.conn, self.tmp.name, cmd, args, request_id="req_r5", k_user=self.k_user
             )
 
         # 1. Legacy approval.approve refuses progressed and terminal tasks

@@ -176,10 +176,7 @@ def set_private_dir_acl(path_or_fd: str | int, mode: int = 0o700) -> None:
 
 def set_private_file_acl(path_or_fd: str | int, mode: int = 0o600) -> None:
     """Set private file permissions (0o600) on POSIX."""
-    if isinstance(path_or_fd, int) and not isinstance(path_or_fd, bool):
-        os.fchmod(path_or_fd, mode)
-    else:
-        os.chmod(path_or_fd, mode)
+    set_private_dir_acl(path_or_fd, mode)
 
 
 def fchmod_private(fd: int, mode: int = 0o600) -> None:

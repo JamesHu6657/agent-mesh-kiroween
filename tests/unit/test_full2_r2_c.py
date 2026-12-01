@@ -16,7 +16,7 @@ from unittest import mock
 import mesh.constants as c
 from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.clock import now_iso_utc
-from mesh.core.db import init_db, transaction
+from mesh.core.db import transaction
 from mesh.core.ids import generate_id
 from mesh.core.redact import redact
 from mesh.core.workspaces import is_approval_pinned_by_ws_reservation, ws_delete_reservation_key
@@ -24,6 +24,7 @@ from mesh.daemon import merge, recovery, supervisor
 from mesh.daemon.handlers import run as run_handlers
 from mesh.daemon.handlers.approval import handle_approval_approve
 from mesh.daemon.handlers.base import Effect, HandlerContext
+from tests.helpers import make_test_ctx, setup_home_and_db
 from mesh.daemon.server import DaemonServer, _store_idempotency_row
 from mesh.errors import MeshError
 
@@ -31,77 +32,31 @@ MESH_PROC_LOCK = "shared"
 
 
 def _setup_home_and_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    for sub in ("run", "logs", "runs", "merges", "workspaces"):
-        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    now = now_iso_utc()
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-            "default_profile, created_at, updated_at) VALUES ('agt_lead', 'none', 'inbox', 1, '[]', 1, 'edit', ?, ?);",
-            (now, now),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_other', 'agent', 'lead2', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-            "default_profile, created_at, updated_at) VALUES ('agt_other', 'none', 'inbox', 1, '[]', 1, 'edit', ?, ?);",
-            (now, now),
-        )
-        conn.execute(
-            "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, integration_branch, "
-            "created_by, created_via, version, created_at, updated_at) "
-            "VALUES ('prj_1', 'P1', 'goal', 'active', ?, 'main', 'mesh/prj_1/integration', 'usr_1', 'direct', 1, ?, ?);",
-            (os.path.join(tmp, "repo1"), now, now),
-        )
-        conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('lead_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', ?);",
-            (now,),
-        )
+    home, conn = setup_home_and_db(
+        tmp,
+        subdirs=("run", "logs", "runs", "merges", "workspaces"),
+        ts=None,
+        agents=[
+            {"id": "agt_lead", "name": "lead1", "can_lead": 1, "capabilities_json": "[]"},
+            {"id": "agt_other", "name": "lead2", "can_lead": 1, "capabilities_json": "[]"},
+        ],
+        project={
+            "id": "prj_1",
+            "name": "P1",
+            "goal": "goal",
+            "repo_path": os.path.join(tmp, "repo1"),
+            "base_branch": "main",
+            "integration_branch": "mesh/prj_1/integration",
+        },
+        lead_assignment=("lead_1", "prj_1", "agt_lead"),
+    )
     os.makedirs(os.path.join(tmp, "repo1"), mode=0o700, exist_ok=True)
     return home, conn
 
 
-def _ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal_id: str = "usr_1",
-    actor_kind: str = "user",
-    via: str = "direct",
-    approval: str = None,
-    request_id: str = "req_test",
-    k_user: bytes = None,
-    dry_run: bool = False,
-) -> HandlerContext:
-    name = "user" if actor_kind == "user" else "lead1"
-    return HandlerContext(
-        conn=conn,
-        principal={"id": principal_id, "kind": actor_kind, "name": name},
-        actor_kind=actor_kind,
-        via=via,
-        request_id=request_id,
-        home=home,
-        cmd=cmd,
-        args=args,
-        approval=approval,
-        k_user=k_user,
-        dry_run=dry_run,
-        testing_mode=True,
+def _ctx(*args, actor_kind: str = "user", **kwargs) -> HandlerContext:
+    return make_test_ctx(
+        *args, actor_kind=actor_kind, principal_name="user" if actor_kind == "user" else "lead1", **kwargs
     )
 
 

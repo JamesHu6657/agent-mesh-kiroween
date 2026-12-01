@@ -30,7 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from mesh.platform import paths as plat_paths, perms as plat_perms
 from tests.helpers import MeshHarness, rmtree_deep
@@ -341,6 +341,91 @@ class GitMeshHarness(MeshHarness):
         env = {k: v for k, v in super().get_env().items() if not k.startswith("GIT_")}
         env.update(self.git_fixture.git_env_vars())
         return env
+
+    def create_repo_project(
+        self,
+        name: str,
+        *,
+        test_command: str = "none",
+        with_gitlink: bool = False,
+        identity: bool = True,
+        via: str = "project_create",
+        title: Optional[str] = None,
+        goal: str = "G",
+        criterion: str = "C1",
+        lead: str = "lead1",
+        token: Optional[str] = None,
+        before_submit: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[str, str]:
+        """Create a K0 repo (optionally with a gitlink) and register a project on it."""
+        repo = self.git_fixture.make_k0(name, identity=identity)
+        if with_gitlink:
+            base_sha = self.git_fixture.head(repo, "main")
+            self.git_fixture.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base_sha},vendor_sub")
+            os.makedirs(os.path.join(repo, "vendor_sub"), exist_ok=True)
+            self.git_fixture.git(repo, "commit", "-q", "-m", "add gitlink vendor_sub")
+        if before_submit is not None:
+            before_submit(repo)
+        subcmd = ("intake", "submit") if via == "intake" else ("project", "create")
+        proj_title = title if title is not None else (f"Code {name}" if via == "intake" else f"P-{name}")
+        cli_kw = {"token": token} if token is not None else {"user": True}
+        rc, resp = self.cli(
+            *subcmd,
+            "--title", proj_title,
+            "--goal", goal,
+            "--criterion", criterion,
+            "--repo", repo,
+            "--base-branch", "main",
+            "--test-command", test_command,
+            "--lead", lead,
+            **cli_kw,
+        )
+        assert rc == 0, f"{' '.join(subcmd)} failed: {resp}"
+        return repo, resp["data"]["id"]
+
+    def start_commit_submit_accept(
+        self,
+        prj: str,
+        title: str,
+        fname: str,
+        *,
+        content: Optional[str] = None,
+        lead_token: str,
+        ibx_token: str,
+        spec: str = "S",
+        assignee: str = "ibx",
+    ) -> Tuple[str, str]:
+        """Create, start, commit *fname*, submit, and accept a code task; return ``(task_id, workspace)``."""
+        rc, resp = self.cli(
+            "task", "create", "--project", prj, "--title", title, "--spec", spec,
+            "--assignee", assignee, token=lead_token,
+        )
+        assert rc == 0, f"task create failed: {resp}"
+        tsk = resp["data"]["id"]
+        rc, st = self.cli("task", "start", tsk, token=ibx_token)
+        assert rc == 0, f"task start failed: {st}"
+        ws = st["data"]["workspace"]
+        full = os.path.join(ws, fname)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content if content is not None else (fname + "\n"))
+        self.git_fixture.git(ws, "add", fname)
+        self.git_fixture.git(ws, "commit", "-m", title, identity=True)
+        rc, sub = self.cli(
+            "task", "submit", tsk, "--run", st["data"]["run_id"], "--fence", str(st["data"]["fence"]),
+            "--summary", "done", token=ibx_token,
+        )
+        assert rc == 0, f"task submit failed: {sub}"
+        rc, acc = self.cli("task", "accept", tsk, token=lead_token)
+        assert rc == 0, f"task accept failed: {acc}"
+        return tsk, ws
+
+    def doctor_and_audit_ok(self, *, timeout: float = 60.0) -> None:
+        """Assert both ``doctor --check-invariants`` and ``audit verify`` succeed."""
+        rc_d, resp_d = self.cli("doctor", "--check-invariants", user=True, timeout=timeout)
+        assert rc_d == 0, f"doctor --check-invariants failed: {resp_d}"
+        rc_a, resp_a = self.cli("audit", "verify", user=True, timeout=timeout)
+        assert rc_a == 0, f"audit verify failed: {resp_a}"
 
     def teardown(self) -> None:
         """Harness teardown first (daemon, invariants, tripwire), then the git fixture."""
