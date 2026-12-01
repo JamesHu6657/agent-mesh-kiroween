@@ -1,5 +1,6 @@
 """Regression tests for Group F findings (P1-8, P2-4, P2-6, P2-8)."""
 
+import hmac
 import sys
 import json
 import os
@@ -10,20 +11,25 @@ import subprocess
 import tempfile
 import time
 import unittest
+from typing import Any, Dict, Optional
 from unittest import mock
 
 import mesh.constants as c
 from mesh.core import logfile
+from mesh.core.approvals import create_or_get_pending_approval
 from mesh.core.auth import derive_user_keys
 from mesh.core.clock import DURATION_PATTERN, now_iso_utc, parse_duration
 from mesh.core.db import connect_db, init_db, transaction
 from mesh.core.events import compute_event_hash, compute_user_event_mac, record_event, verify_event_chain
+from mesh.core.grants import create_or_get_standing_grant, revoke_standing_grant
 from mesh.core.ids import ID_PATTERN, generate_id, is_valid_id, parse_id
 from mesh.core.init import init_mesh_home
 from mesh.core.repos import deliver_to_base
-from mesh.daemon.handlers.agent import handle_agent_token_issue
-from mesh.daemon.handlers.audit import handle_audit_verify
+from mesh.daemon.handlers.agent import handle_agent_create, handle_agent_token_issue
+from mesh.daemon.handlers.approval import handle_approval_approve
+from mesh.daemon.handlers.audit import _mac_equals, handle_audit_verify
 from mesh.daemon.handlers.base import HandlerContext
+from mesh.daemon.handlers.project import handle_project_create
 from mesh.daemon.handlers.task import handle_task_start
 from mesh.daemon.scheduler import check_queued_tasks_t6
 from mesh.errors import MeshError
@@ -32,7 +38,13 @@ from mesh.errors import MeshError
 PASS = "correct-horse-battery-staple"
 
 
-def _audit_ctx(conn: sqlite3.Connection, home: str, k_user: bytes) -> HandlerContext:
+def _audit_ctx(
+    conn: sqlite3.Connection,
+    home: str,
+    k_user: bytes,
+    cmd: str = "audit.verify",
+    args: Optional[Dict[str, Any]] = None,
+) -> HandlerContext:
     user_row = conn.execute("SELECT id FROM principals WHERE kind = 'user' LIMIT 1;").fetchone()
     uid = user_row["id"] if user_row else "user"
     return HandlerContext(
@@ -42,8 +54,8 @@ def _audit_ctx(conn: sqlite3.Connection, home: str, k_user: bytes) -> HandlerCon
         via="direct",
         request_id=generate_id("req"),
         home=home,
-        cmd="audit.verify",
-        args={},
+        cmd=cmd,
+        args=args or {},
         k_user=k_user,
         testing_mode=True,
     )
@@ -256,6 +268,208 @@ class TestP1_8AuditAndEventChain(unittest.TestCase):
                     handle_audit_verify(_audit_ctx(conn, home, k_user))
                 self.assertEqual(cm.exception.code, c.AUDIT_MISMATCH)
                 self.assertIn(2, cm.exception.details["broken_event_seqs"])
+            finally:
+                conn.close()
+
+    def test_audit_mac_comparison_match_mismatch_and_wrong_type(self) -> None:
+        mac_str = "a" * 64
+        mac_bytes = mac_str.encode("utf-8")
+
+        with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+            self.assertTrue(_mac_equals(mac_str, mac_str))
+            self.assertTrue(_mac_equals(mac_bytes, mac_bytes))
+            self.assertFalse(_mac_equals("b" * 64, mac_str))
+            self.assertFalse(_mac_equals(b"b" * 64, mac_bytes))
+            self.assertFalse(_mac_equals("caf\u00e9", mac_str))
+            self.assertEqual(spy.call_count, 5)
+
+        # Mismatched str/bytes types must return False to preserve != parity
+        with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+            self.assertFalse(_mac_equals(mac_bytes, mac_str))
+            self.assertFalse(_mac_equals(mac_str, mac_bytes))
+            self.assertEqual(spy.call_count, 0)
+
+        # Unencodable lone surrogate hits UnicodeEncodeError branch and returns False
+        with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+            self.assertFalse(_mac_equals("\ud800", mac_str))
+            self.assertFalse(_mac_equals(mac_str, "\ud800"))
+            self.assertFalse(_mac_equals("\ud800", "\ud800"))
+            self.assertEqual(spy.call_count, 0)
+
+        # Non-str/bytes values must be treated as mismatch rather than raising TypeError
+        for bad in (None, 123, 1.5, ["a"], {"mac": mac_str}, bytearray(mac_bytes)):
+            self.assertFalse(_mac_equals(bad, mac_str))
+            self.assertFalse(_mac_equals(mac_str, bad))
+            self.assertFalse(_mac_equals(bad, bad))
+
+        # End-to-end handle_audit_verify runs covering event, approval, and standing-grant MACs
+        with tempfile.TemporaryDirectory(prefix="mh-mac-cmp-") as tmp:
+            home = os.path.join(tmp, "home")
+            with mock.patch.dict(os.environ, {"MESH_TESTING": "1"}):
+                init_mesh_home(home, PASS)
+            conn = connect_db(os.path.join(home, "mesh.db"))
+            try:
+                k_user = _derive_k_user(conn, PASS)
+                user_id = conn.execute("SELECT id FROM principals WHERE kind = 'user' LIMIT 1;").fetchone()["id"]
+                with transaction(conn):
+                    lead = handle_agent_create(
+                        _audit_ctx(
+                            conn,
+                            home,
+                            k_user,
+                            cmd="agent.create",
+                            args={
+                                "name": "lead1",
+                                "adapter": "none",
+                                "delivery": "inbox",
+                                "can_lead": True,
+                                "capabilities": ["intake"],
+                            },
+                        )
+                    ).data
+                    prj = handle_project_create(
+                        _audit_ctx(
+                            conn,
+                            home,
+                            k_user,
+                            cmd="project.create",
+                            args={"title": "Proj", "goal": "Goal", "criterion": ["c1"], "lead": "lead1"},
+                        )
+                    ).data
+                    apr = create_or_get_pending_approval(
+                        conn,
+                        category="deploy",
+                        op="external.deploy",
+                        requested_by=lead["id"],
+                        params={"env": "staging"},
+                        summary="deploy staging",
+                        project_id=prj["id"],
+                        testing_mode=True,
+                    )
+                    handle_approval_approve(
+                        _audit_ctx(
+                            conn,
+                            home,
+                            k_user,
+                            cmd="approval.approve",
+                            args={"approval_id": apr["approval_id"], "op_hash": apr["op_hash"]},
+                        )
+                    )
+                    grant, _ = create_or_get_standing_grant(
+                        conn,
+                        project_id=prj["id"],
+                        category="retry_over_limit",
+                        actor_id=user_id,
+                        k_user=k_user,
+                    )
+                    revoke_standing_grant(
+                        conn,
+                        grant_id=grant["id"],
+                        actor_id=user_id,
+                        k_user=k_user,
+                        reason="mac test",
+                    )
+
+                direct_event_count = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE actor_kind = 'user' AND via = 'direct';"
+                ).fetchone()[0]
+                ev_row = conn.execute(
+                    "SELECT seq, id, user_mac FROM events WHERE actor_kind = 'user' AND via = 'direct' ORDER BY seq DESC LIMIT 1;"
+                ).fetchone()
+                apr_row = conn.execute(
+                    "SELECT id, user_mac FROM approvals WHERE id = ?;", (apr["approval_id"],)
+                ).fetchone()
+                grant_row = conn.execute(
+                    "SELECT id, user_mac, revoked_user_mac FROM standing_grants WHERE id = ?;", (grant["id"],)
+                ).fetchone()
+                ev_seq, ev_id, orig_ev_mac = ev_row["seq"], ev_row["id"], ev_row["user_mac"]
+                aid, orig_apr_mac = apr_row["id"], apr_row["user_mac"]
+                gid, orig_grant_mac, orig_rev_mac = grant_row["id"], grant_row["user_mac"], grant_row["revoked_user_mac"]
+
+                # 1. Valid MACs pass and exercise compare_digest for events, approval, grant create, and grant revoke
+                with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+                    res = handle_audit_verify(_audit_ctx(conn, home, k_user))
+                    self.assertGreater(res.data["events_verified"], 0)
+                    self.assertEqual(res.data["approvals_verified"], 1)
+                    self.assertEqual(spy.call_count, direct_event_count + 3)
+                    for valid_mac in (orig_ev_mac, orig_apr_mac, orig_grant_mac, orig_rev_mac):
+                        mb = valid_mac.encode("utf-8")
+                        self.assertIn(mock.call(mb, mb), spy.call_args_list)
+
+                _drop_event_triggers(conn)
+
+                # 2. Tampered event user_mac (including non-ASCII value)
+                for bad_mac in ("0" * 64, "caf\u00e9"):
+                    with self.subTest(target="event", bad_mac=bad_mac):
+                        try:
+                            conn.execute("UPDATE events SET user_mac = ? WHERE seq = ?;", (bad_mac, ev_seq))
+                            conn.commit()
+                            with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+                                with self.assertRaises(MeshError) as cm:
+                                    handle_audit_verify(_audit_ctx(conn, home, k_user))
+                                self.assertTrue(spy.called)
+                                self.assertIn(
+                                    mock.call(bad_mac.encode("utf-8"), orig_ev_mac.encode("utf-8")),
+                                    spy.call_args_list,
+                                )
+                            self.assertEqual(cm.exception.code, c.AUDIT_MISMATCH)
+                            self.assertIn(ev_seq, cm.exception.details["broken_event_seqs"])
+                            self.assertIn(
+                                f"Event {ev_id} (seq {ev_seq}) user_mac signature mismatch",
+                                cm.exception.details["reasons"],
+                            )
+                        finally:
+                            conn.execute("UPDATE events SET user_mac = ? WHERE seq = ?;", (orig_ev_mac, ev_seq))
+                            conn.commit()
+
+                # 3. Tampered approval user_mac
+                with self.subTest(target="approval"):
+                    bad_mac = "0" * 64
+                    try:
+                        conn.execute("UPDATE approvals SET user_mac = ? WHERE id = ?;", (bad_mac, aid))
+                        conn.commit()
+                        with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+                            with self.assertRaises(MeshError) as cm:
+                                handle_audit_verify(_audit_ctx(conn, home, k_user))
+                            self.assertTrue(spy.called)
+                            self.assertIn(
+                                mock.call(bad_mac.encode("utf-8"), orig_apr_mac.encode("utf-8")),
+                                spy.call_args_list,
+                            )
+                        self.assertEqual(cm.exception.code, c.AUDIT_MISMATCH)
+                        self.assertIn(aid, cm.exception.details["broken_approval_ids"])
+                        self.assertIn(
+                            f"Approval {aid} direct user_mac signature mismatch",
+                            cm.exception.details["reasons"],
+                        )
+                    finally:
+                        conn.execute("UPDATE approvals SET user_mac = ? WHERE id = ?;", (orig_apr_mac, aid))
+                        conn.commit()
+
+                # 4. Tampered standing-grant user_mac and revoked_user_mac
+                for col, orig_mac, expected_reason in (
+                    ("user_mac", orig_grant_mac, f"Standing grant '{gid}' user_mac signature mismatch"),
+                    ("revoked_user_mac", orig_rev_mac, f"Standing grant '{gid}' revoked_user_mac signature mismatch"),
+                ):
+                    with self.subTest(target=f"standing_grant.{col}"):
+                        bad_mac = "0" * 64
+                        try:
+                            conn.execute(f"UPDATE standing_grants SET {col} = ? WHERE id = ?;", (bad_mac, gid))
+                            conn.commit()
+                            with mock.patch("mesh.daemon.handlers.audit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+                                with self.assertRaises(MeshError) as cm:
+                                    handle_audit_verify(_audit_ctx(conn, home, k_user))
+                                self.assertTrue(spy.called)
+                                self.assertIn(
+                                    mock.call(bad_mac.encode("utf-8"), orig_mac.encode("utf-8")),
+                                    spy.call_args_list,
+                                )
+                            self.assertEqual(cm.exception.code, c.AUDIT_MISMATCH)
+                            self.assertIn(f"grant:{gid}", cm.exception.details["state_mismatches"])
+                            self.assertIn(expected_reason, cm.exception.details["reasons"])
+                        finally:
+                            conn.execute(f"UPDATE standing_grants SET {col} = ? WHERE id = ?;", (orig_mac, gid))
+                            conn.commit()
             finally:
                 conn.close()
 
