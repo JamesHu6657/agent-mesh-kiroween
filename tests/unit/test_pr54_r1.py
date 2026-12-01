@@ -28,6 +28,7 @@ from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.handlers.project import handle_project_deliver
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
+from tests.helpers import make_test_ctx
 
 
 def _stream(text: str, exact=(), jsonl: bool = False, steps=(1, 7, 64, 4096)) -> str:
@@ -42,16 +43,15 @@ def _stream(text: str, exact=(), jsonl: bool = False, steps=(1, 7, 64, 4096)) ->
 
 
 def _make_ctx(conn, home: str, cmd: str, args: dict) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
+    return make_test_ctx(
+        conn,
+        home,
+        cmd,
+        args,
         principal={"id": "user", "kind": "user"},
-        actor_kind="user",
-        via="direct",
         request_id="req_pr54_r1",
-        home=home,
-        cmd=cmd,
-        args=args,
         k_user=b"k" * 32,
+        testing_mode=False,
     )
 
 

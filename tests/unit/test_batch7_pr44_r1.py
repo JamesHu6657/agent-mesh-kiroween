@@ -44,6 +44,7 @@ from mesh.daemon.handlers.project import (
 )
 from mesh.daemon.handlers.task import handle_task_wait
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -402,17 +403,18 @@ class TestPr44R1WaitRevokedCapability(unittest.TestCase):
         }
 
     def _ctx(self, cmd: str, args: Dict[str, Any]) -> HandlerContext:
-        return HandlerContext(
-            conn=self.conn,
+        return make_test_ctx(
+            self.conn,
+            self.temp_dir.name,
+            cmd,
+            args,
             principal=self._stale_principal(),
             actor_kind="agent",
             via="relayed",
             request_id="req_wait",
-            home=self.temp_dir.name,
-            cmd=cmd,
-            args=args,
             relayed_by="usr_1",
             credential_id="cred_1",
+            testing_mode=False,
         )
 
     def _run_wait_and_revoke(self, coro) -> None:

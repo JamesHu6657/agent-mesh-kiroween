@@ -49,6 +49,7 @@ from mesh.daemon.handlers.event import _list_events, handle_event_list, handle_e
 from mesh.daemon.handlers.inbox import handle_inbox_list, handle_inbox_wait
 from mesh.daemon.handlers.project import handle_project_complete, handle_project_set_lead
 from mesh.errors import DbIntegrityError, MeshError
+from tests.helpers import make_test_ctx
 
 PASS = "correcthorsebatterystaple"
 USER = {"id": "usr_1", "name": "user"}
@@ -142,15 +143,8 @@ class TestBatch7G3Redaction(unittest.TestCase):
         self.tmp.cleanup()
 
     def _ctx(self, cmd: str, args: dict) -> HandlerContext:
-        return HandlerContext(
-            conn=self.conn,
-            principal=dict(USER),
-            actor_kind="user",
-            via="direct",
-            request_id="req-g3",
-            home=self.tmp.name,
-            cmd=cmd,
-            args=args,
+        return make_test_ctx(
+            self.conn, self.tmp.name, cmd, args, principal=dict(USER), request_id="req-g3", testing_mode=False
         )
 
     def test_project_complete_redacts_completion_report_json(self) -> None:

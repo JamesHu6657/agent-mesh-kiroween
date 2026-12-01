@@ -33,68 +33,27 @@ from mesh.daemon.handlers.base import HandlerContext
 from mesh.errors import MeshError
 from mesh.platform import perms as plat_perms
 from tests.gitfixture import GitFixture
-from tests.helpers import restore_accessible_for_test, set_world_readable_for_test
+from tests.helpers import make_test_ctx, restore_accessible_for_test, set_world_readable_for_test, setup_home_and_db
 
 
 PASS = "correct-horse-battery-staple"
 
 
 def _make_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    for sub in ("logs", "run", "runs", "workspaces"):
-        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    ts = "2026-01-01T00:00:00.000Z"
-    with transaction(conn):
-        conn.execute("INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);", (ts,))
-        conn.execute("INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);", (ts,))
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-            "default_profile, created_at, updated_at) "
-            "VALUES ('agt_lead', 'none', 'inbox', 1, '[\"intake\"]', 2, 'edit', ?, ?);",
-            (ts, ts),
-        )
-        conn.execute("INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_ibx', 'agent', 'ibx1', ?);", (ts,))
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-            "default_profile, created_at, updated_at) "
-            "VALUES ('agt_ibx', 'none', 'inbox', 0, '[\"intake\"]', 2, 'edit', ?, ?);",
-            (ts, ts),
-        )
-        conn.execute(
-            "INSERT INTO projects (id, name, goal, status, created_by, created_via, version, created_at, updated_at) "
-            "VALUES ('prj_1', 'Proj1', 'Goal1', 'active', 'usr_1', 'direct', 1, ?, ?);",
-            (ts, ts),
-        )
-        conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('lead_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', ?);",
-            (ts,),
-        )
-    return home, conn
-
-
-def _ctx(
-    conn,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal: dict | None = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal=principal or {"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind=actor_kind,
-        via=via,
-        request_id=generate_id("req"),
-        home=home,
-        cmd=cmd,
-        args=args,
-        testing_mode=True,
+    return setup_home_and_db(
+        tmp,
+        subdirs=("logs", "run", "runs", "workspaces"),
+        agents=[
+            {"id": "agt_lead", "name": "lead1", "can_lead": 1, "max_concurrency": 2},
+            {"id": "agt_ibx", "name": "ibx1", "can_lead": 0, "max_concurrency": 2},
+        ],
+        project={"id": "prj_1", "name": "Proj1", "goal": "Goal1"},
+        lead_assignment=("lead_1", "prj_1", "agt_lead"),
     )
+
+
+def _ctx(*args, **kwargs) -> HandlerContext:
+    return make_test_ctx(*args, request_id=generate_id("req"), **kwargs)
 
 
 class TestP1_12CliBooleanOptionalAndHandlerArgValidation(unittest.TestCase):

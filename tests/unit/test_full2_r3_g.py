@@ -40,6 +40,7 @@ from mesh.daemon.handlers.project import handle_intake_submit, handle_project_se
 from mesh.daemon.handlers.task import handle_task_create
 from mesh.daemon.server import dispatch_internal_request
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 PASS = "correct-horse-battery-staple"
 
@@ -60,18 +61,7 @@ def _user_ctx(
 ) -> HandlerContext:
     user_row = conn.execute("SELECT id FROM principals WHERE kind = 'user' LIMIT 1;").fetchone()
     uid = user_row["id"] if user_row else "usr_1"
-    return HandlerContext(
-        conn=conn,
-        principal={"id": uid, "name": "user", "kind": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id=generate_id("req"),
-        home=home,
-        cmd=cmd,
-        args=args,
-        k_user=k_user,
-        testing_mode=True,
-    )
+    return make_test_ctx(conn, home, cmd, args, principal_id=uid, request_id=generate_id("req"), k_user=k_user)
 
 
 def _agent_ctx(
@@ -86,16 +76,15 @@ def _agent_ctx(
     evidence_ref: str | None = None,
     credential_id: str | None = None,
 ) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
+    return make_test_ctx(
+        conn,
+        home,
+        cmd,
+        args,
         principal=principal,
         actor_kind="agent",
         via=via,
         request_id=generate_id("req"),
-        home=home,
-        cmd=cmd,
-        args=args,
-        testing_mode=True,
         relayed_by=principal.get("name") if via == "relayed" else None,
         user_statement=user_statement,
         evidence_ref=evidence_ref,

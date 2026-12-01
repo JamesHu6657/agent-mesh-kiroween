@@ -43,18 +43,12 @@ from tests.gitfixture import GitFixture
 from tests.helpers import fake_peer_creds
 
 
+from tests.helpers import make_test_ctx
+
+
 def _make_ctx(conn: sqlite3.Connection, home: str, cmd: str, args: dict) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal={"id": "user", "kind": "user", "name": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id="req_full2_r1",
-        home=home,
-        cmd=cmd,
-        args=args,
-        k_user=b"k" * 32,
-        testing_mode=True,
+    return make_test_ctx(
+        conn, home, cmd, args, principal_id="user", request_id="req_full2_r1", k_user=b"k" * 32
     )
 
 

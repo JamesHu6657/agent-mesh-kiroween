@@ -109,6 +109,146 @@ def wait_until(pred: Callable[[], Any], timeout: float = 10.0, step: float = 0.0
     return bool(pred())
 
 
+def make_test_ctx(
+    conn: sqlite3.Connection,
+    home: str,
+    cmd: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    principal: Optional[Dict[str, Any]] = None,
+    principal_id: str = "usr_1",
+    principal_name: Optional[str] = None,
+    actor_kind: str = "user",
+    via: str = "direct",
+    request_id: str = "req_test",
+    dry_run: bool = False,
+    testing_mode: bool = True,
+    k_user: Optional[bytes] = None,
+    approval: Optional[str] = None,
+    credential_id: Optional[str] = None,
+    relayed_by: Optional[str] = None,
+    user_statement: Optional[str] = None,
+    evidence_ref: Optional[str] = None,
+    idempotency: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Build a ``HandlerContext`` for direct unit-testing of daemon handlers."""
+    from mesh.daemon.handlers.base import HandlerContext
+
+    if principal is None:
+        if principal_name is None:
+            principal_name = "user" if actor_kind == "user" else ("lead1" if principal_id == "agt_lead" else "worker1")
+        principal = {"id": principal_id, "kind": actor_kind, "name": principal_name}
+    ctx = HandlerContext(
+        conn=conn,
+        principal=principal,
+        actor_kind=actor_kind,
+        via=via,
+        request_id=request_id,
+        home=home,
+        cmd=cmd,
+        args={} if args is None else args,
+        dry_run=dry_run,
+        k_user=k_user,
+        testing_mode=testing_mode,
+        approval=approval,
+        credential_id=credential_id,
+        relayed_by=relayed_by,
+        user_statement=user_statement,
+        evidence_ref=evidence_ref,
+    )
+    if idempotency is not None:
+        ctx.idempotency = idempotency  # type: ignore[attr-defined]
+    return ctx
+
+
+def setup_home_and_db(
+    tmp: str,
+    *,
+    subdirs: Tuple[str, ...] = ("workspaces", "run", "runs"),
+    ts: Optional[str] = "2026-01-01T00:00:00.000Z",
+    boot_id: Optional[str] = None,
+    agents: Optional[List[Dict[str, Any]]] = None,
+    project: Optional[Dict[str, Any]] = None,
+    lead_assignment: Optional[Tuple[str, str, str]] = None,
+    row_factory: bool = False,
+) -> Tuple[str, sqlite3.Connection]:
+    """Create ``<tmp>/home`` + subdirs, init ``mesh.db``, and seed principals/agents/project."""
+    from mesh.core.clock import now_iso_utc
+    from mesh.core.db import init_db, transaction
+
+    home = os.path.join(tmp, "home")
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    for sub in subdirs:
+        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
+    conn = init_db(os.path.join(home, "mesh.db"))
+    if row_factory:
+        conn.row_factory = sqlite3.Row
+    now = now_iso_utc() if ts is None else ts
+    with transaction(conn):
+        if boot_id is not None:
+            conn.execute(
+                "INSERT INTO boots (id, pid, started_at, crashed) VALUES (?, ?, ?, 0);",
+                (boot_id, os.getpid(), now),
+            )
+        conn.execute(
+            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
+            (now,),
+        )
+        for ag in agents or ():
+            conn.execute(
+                "INSERT INTO principals (id, kind, name, created_at) VALUES (?, 'agent', ?, ?);",
+                (ag["id"], ag["name"], now),
+            )
+            conn.execute(
+                "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
+                "default_profile, max_unapproved_profile, default_model, allowed_models_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    ag["id"],
+                    ag.get("adapter", "none"),
+                    ag.get("delivery", "inbox"),
+                    ag.get("can_lead", 0),
+                    ag.get("capabilities_json", '["intake"]'),
+                    ag.get("max_concurrency", 1),
+                    ag.get("default_profile", "edit"),
+                    ag.get("max_unapproved_profile", "dev"),
+                    ag.get("default_model"),
+                    ag.get("allowed_models_json", "[]"),
+                    now,
+                    now,
+                ),
+            )
+        if project is not None:
+            p = project
+            conn.execute(
+                "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, integration_branch, "
+                "base_commit, created_by, created_via, version, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'usr_1', ?, ?, ?, ?);",
+                (
+                    p.get("id", "prj_1"),
+                    p.get("name", "P"),
+                    p.get("goal", "G"),
+                    p.get("status", "active"),
+                    p.get("repo_path"),
+                    p.get("base_branch"),
+                    p.get("integration_branch"),
+                    p.get("base_commit"),
+                    p.get("created_via", "direct"),
+                    p.get("version", 1),
+                    now,
+                    now,
+                ),
+            )
+        if lead_assignment is not None:
+            la_id, la_prj, la_agt = lead_assignment
+            conn.execute(
+                "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
+                "VALUES (?, ?, ?, 'usr_1', 'direct', ?);",
+                (la_id, la_prj, la_agt, now),
+            )
+    return home, conn
+
+
 def raw_socket_call(
     sock_path: str,
     payload: Union[bytes, Dict[str, Any]],

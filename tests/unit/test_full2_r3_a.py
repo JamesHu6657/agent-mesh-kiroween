@@ -28,34 +28,11 @@ from mesh.daemon.handlers.task import handle_task_close
 from mesh.daemon.server import DaemonServer, dispatch_internal_request
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, make_test_ctx
 
 
-def _make_ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: dict,
-    *,
-    principal: dict | None = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-    approval: str | None = None,
-    k_user: bytes | None = b"k" * 32,
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal=principal or {"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind=actor_kind,
-        via=via,
-        request_id="req_full2_r3_a",
-        home=home,
-        cmd=cmd,
-        args=args,
-        approval=approval,
-        k_user=k_user,
-        testing_mode=True,
-    )
+def _make_ctx(*args, k_user: bytes | None = b"k" * 32, **kwargs) -> HandlerContext:
+    return make_test_ctx(*args, request_id="req_full2_r3_a", k_user=k_user, **kwargs)
 
 
 async def _send_req(srv: DaemonServer, payload: dict) -> dict:

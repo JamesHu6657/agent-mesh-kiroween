@@ -24,33 +24,19 @@ from mesh.daemon.handlers.base import Effect, HandlerContext
 from mesh.daemon.server import DaemonServer
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, setup_home_and_db
 
 # merge.run_test_step scans real /proc for leftovers.
 MESH_PROC_LOCK = "shared"
 
 
 def _setup_home_and_db(tmp: str) -> tuple[str, sqlite3.Connection]:
-    home = os.path.join(tmp, "home")
-    for sub in ("logs", "run", "runs", "merges", "workspaces"):
-        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    now = now_iso_utc()
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
-            "default_profile, created_at, updated_at) VALUES ('agt_lead', 'none', 'inbox', 1, '[]', 2, 'edit', ?, ?);",
-            (now, now),
-        )
-    return home, conn
+    return setup_home_and_db(
+        tmp,
+        subdirs=("logs", "run", "runs", "merges", "workspaces"),
+        ts=None,
+        agents=[{"id": "agt_lead", "name": "lead1", "can_lead": 1, "capabilities_json": "[]", "max_concurrency": 2}],
+    )
 
 
 async def _send_req(srv: DaemonServer, payload: dict) -> dict:
