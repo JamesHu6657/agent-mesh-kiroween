@@ -5173,6 +5173,120 @@ class TestDesktopBridgeBatch3S4S6Tray(unittest.TestCase):
         self.assertFalse(bad_method["ok"])
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", bad_method["error"]["message"]))
 
+    def test_set_desktop_prefs_short_circuits_empty_updates_without_writing(self) -> None:
+        from mesh.desktop.state import DesktopStateStore
+
+        state_path = os.path.join(self.tmp, "empty_prefs_state.json")
+        home_a = os.path.join(self.tmp, "home-a")
+        home_b = os.path.join(self.tmp, "home-b")
+        os.makedirs(home_a, exist_ok=True)
+        os.makedirs(home_b, exist_ok=True)
+
+        store_a = DesktopStateStore(home_a, path=state_path)
+        self.assertIsNotNone(store_a.update_prefs({"close_to_tray": False, "tray_hint_shown": True}))
+
+        store_b = DesktopStateStore(home_b, path=state_path)
+        ctrl = _FakeDaemonController()
+        bridge_b = DesktopBridge(
+            home=home_b,
+            client_factory=ctrl.make_client,
+            push_enabled=False,
+            state_store=store_b,
+        )
+        self.addCleanup(bridge_b.close)
+
+        with mock.patch.object(store_b, "update_prefs", wraps=store_b.update_prefs) as spy_update:
+            res_empty = bridge_b.set_desktop_prefs({})
+            res_unknown = bridge_b.set_desktop_prefs({"unknown_key": "ignored"})
+            spy_update.assert_not_called()
+
+        self.assertTrue(res_empty["ok"], res_empty)
+        self.assertFalse(res_empty["data"]["close_to_tray"])
+        self.assertTrue(res_unknown["ok"], res_unknown)
+        self.assertFalse(res_unknown["data"]["close_to_tray"])
+
+        with open(state_path, "r", encoding="utf-8") as fp:
+            raw_doc = json.load(fp)
+        self.assertEqual(raw_doc["prefs"], {"close_to_tray": False, "tray_hint_shown": True})
+        self.assertNotIn(store_b.home_key, raw_doc.get("by_home", {}))
+
+    def test_desktop_prefs_exposes_system_language_distinct_from_effective_language(self) -> None:
+        from mesh.desktop.state import DesktopStateStore
+
+        state_path = os.path.join(self.tmp, "sys_lang_state.json")
+        store = DesktopStateStore(self.home, path=state_path)
+        ctrl = _FakeDaemonController()
+        bridge = DesktopBridge(
+            home=self.home,
+            client_factory=ctrl.make_client,
+            push_enabled=False,
+            state_store=store,
+            language="zh-CN",
+        )
+        self.addCleanup(bridge.close)
+
+        with mock.patch.dict(os.environ, {"MESH_UI_LANG": "en"}, clear=False):
+            prefs = bridge.desktop_prefs()
+            self.assertTrue(prefs["ok"], prefs)
+            self.assertEqual(prefs["data"]["language"], "zh-CN")
+            self.assertEqual(prefs["data"]["effective_language"], "zh-CN")
+            self.assertEqual(prefs["data"]["system_language"], "en")
+
+            auto_res = bridge.set_desktop_prefs({"language": "auto"})
+            self.assertTrue(auto_res["ok"], auto_res)
+            self.assertEqual(auto_res["data"]["language"], "auto")
+            self.assertEqual(auto_res["data"]["effective_language"], "en")
+            self.assertEqual(auto_res["data"]["system_language"], "en")
+
+        with mock.patch.dict(os.environ, {"MESH_UI_LANG": "zh-CN"}, clear=False):
+            en_res = bridge.set_desktop_prefs({"language": "en"})
+            self.assertTrue(en_res["ok"], en_res)
+            self.assertEqual(en_res["data"]["language"], "en")
+            self.assertEqual(en_res["data"]["effective_language"], "en")
+            self.assertEqual(en_res["data"]["system_language"], "zh-CN")
+
+    def test_set_desktop_prefs_write_failure_returns_error_without_mutating_lang_or_tray(self) -> None:
+        from mesh.desktop.state import DesktopStateStore
+
+        state_path = os.path.join(self.tmp, "fail_prefs_state.json")
+        store = DesktopStateStore(self.home, path=state_path)
+        ctrl = _FakeDaemonController()
+        bridge = DesktopBridge(
+            home=self.home,
+            client_factory=ctrl.make_client,
+            push_enabled=False,
+            state_store=store,
+            language="zh-CN",
+        )
+        self.addCleanup(bridge.close)
+
+        class _FakeTray:
+            def __init__(self) -> None:
+                self.active = True
+                self.statuses: List[Dict[str, Any]] = []
+
+            def update_status(self, st: Dict[str, Any]) -> None:
+                self.statuses.append(st)
+
+            def stop(self) -> None:
+                self.active = False
+
+        tray = _FakeTray()
+        bridge.attach_tray(tray)
+        initial_tray_updates = len(tray.statuses)
+
+        with mock.patch.object(store, "_write_raw_locked", return_value=False):
+            res = bridge.set_desktop_prefs({"language": "en"})
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"]["code"], c.INTERNAL_ERROR)
+        self.assertEqual(res["error"]["exit_code"], c.EXIT_INTERNAL)
+        self.assertTrue(res["error"]["message"])
+        self.assertEqual(bridge._language_pref, "zh-CN")
+        self.assertEqual(bridge.effective_language(), "zh-CN")
+        self.assertEqual(bridge.tray_status_snapshot()["language"], "zh-CN")
+        self.assertEqual(len(tray.statuses), initial_tray_updates)
+
 
 if __name__ == "__main__":
     unittest.main()

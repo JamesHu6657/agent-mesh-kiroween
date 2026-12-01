@@ -4831,6 +4831,77 @@ class TestDesktopUiBehaviorContracts(unittest.TestCase):
             """
         )
 
+    def test_language_sync_uses_system_language_not_effective_language(self) -> None:
+        """P2-2: explicit language choice must not poison I18N.setSystemLang when returning to auto."""
+        app_js_src = APP_JS_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("setSystemLang(res.data.effective_language)", app_js_src)
+        self.assertNotIn("setSystemLang(prefRes.data.effective_language)", app_js_src)
+        self.assertNotIn("setSystemLang(syncRes.data.effective_language)", app_js_src)
+        self.assertIn("I18N.setSystemLang(res.data.system_language)", app_js_src)
+        self.assertIn("I18N.setSystemLang(prefRes.data.system_language)", app_js_src)
+        self.assertIn("I18N.setSystemLang(syncRes.data.system_language)", app_js_src)
+
+        i18n_js_lit = json.dumps(str(APP_JS_PATH.parent / "i18n.js"))
+        self._run_node_async(
+            f"const i18n = require({i18n_js_lit});\n"
+            + r"""
+            const prevWin = global.window;
+            try {
+              // Simulate an English backend system_language on a WebView whose navigator is zh-CN
+              let rpcMode = "normal";
+              global.window = {
+                navigator: { language: "zh-CN", languages: ["zh-CN"] },
+                pywebview: {
+                  api: {
+                    set_desktop_prefs: async ({ language }) => {
+                      if (rpcMode === "missing_system") {
+                        return { ok: true, data: { language, effective_language: language } };
+                      }
+                      if (rpcMode === "fail") {
+                        return { ok: false, error: { code: "INTERNAL_ERROR", message: "disk full" } };
+                      }
+                      return {
+                        ok: true,
+                        data: {
+                          language,
+                          effective_language: language === "auto" ? "en" : language,
+                          system_language: "en",
+                        },
+                      };
+                    },
+                  },
+                },
+              };
+              app.STATE.bridgeReady = true;
+
+              // Explicit zh-CN sync must keep system_language="en" (never poisoned by effective_language="zh-CN")
+              app.setLanguage("zh-CN", { persist: false, syncBridge: true, rerender: false });
+              await new Promise(resolve => setImmediate(resolve));
+              assert.equal(app.getLanguage(), "zh-CN");
+              assert.equal(app.STATE.desktopPrefs.effective_language, "zh-CN");
+              assert.equal(app.STATE.desktopPrefs.system_language, "en");
+
+              // Returning to auto without waiting for bridge (or when save fails) resolves to true system_language "en"
+              rpcMode = "fail";
+              app.setLanguage("auto", { persist: false, syncBridge: true, rerender: false });
+              assert.equal(app.getLanguage(), "en");
+              await new Promise(resolve => setImmediate(resolve));
+              assert.equal(app.getLanguage(), "en");
+
+              // Even if a payload omits system_language, explicit effective_language must never poison systemLangOverride
+              rpcMode = "missing_system";
+              app.setLanguage("zh-CN", { persist: false, syncBridge: true, rerender: false });
+              await new Promise(resolve => setImmediate(resolve));
+              assert.equal(app.getLanguage(), "zh-CN");
+              app.setLanguage("auto", { persist: false, syncBridge: false, rerender: false });
+              assert.equal(app.getLanguage(), "en");
+            } finally {
+              i18n.setSystemLang(null);
+              global.window = prevWin;
+            }
+            """
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,6 +141,77 @@ class TestDesktopStateStore(unittest.TestCase):
             {"x": 50, "y": 60, "width": 1280, "height": 800, "maximized": True},
         )
 
+    def test_update_prefs_seeds_from_global_prefs_without_clobbering_or_leaking_language(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh-state-seed-") as tmp:
+            state_path = os.path.join(tmp, "desktop_state.json")
+            home_a = os.path.join(tmp, "home-a")
+            home_b = os.path.join(tmp, "home-b")
+            home_c = os.path.join(tmp, "home-c")
+            os.makedirs(home_a)
+            os.makedirs(home_b)
+            os.makedirs(home_c)
+
+            store_a = DesktopStateStore(home_a, path=state_path)
+            saved_a = store_a.update_prefs(
+                {"close_to_tray": False, "tray_hint_shown": True, "language": "zh-CN"}
+            )
+            self.assertEqual(
+                saved_a,
+                {"close_to_tray": False, "tray_hint_shown": True, "language": "zh-CN"},
+            )
+
+            # Inject a legacy top-level language into doc["prefs"] to verify it is never inherited or kept
+            doc = json.loads(Path(state_path).read_text(encoding="utf-8"))
+            doc["prefs"]["language"] = "zh-CN"
+            Path(state_path).write_text(json.dumps(doc), encoding="utf-8")
+
+            # New home_b with no per-home prefs must inherit global bools and keep language per-home
+            store_b = DesktopStateStore(home_b, path=state_path)
+            saved_b = store_b.update_prefs({"language": "en"})
+            self.assertEqual(
+                saved_b,
+                {"close_to_tray": False, "tray_hint_shown": True, "language": "en"},
+            )
+            self.assertEqual(
+                store_b.load_prefs(),
+                {"close_to_tray": False, "tray_hint_shown": True, "language": "en"},
+            )
+
+            raw_doc = json.loads(Path(state_path).read_text(encoding="utf-8"))
+            self.assertEqual(raw_doc["prefs"], {"close_to_tray": False, "tray_hint_shown": True})
+            self.assertNotIn("language", raw_doc["prefs"])
+
+            # Another fresh home_c still sees global bools and defaults language to auto
+            store_c = DesktopStateStore(home_c, path=state_path)
+            self.assertEqual(
+                store_c.load_prefs(),
+                {"close_to_tray": False, "tray_hint_shown": True, "language": "auto"},
+            )
+
+            # Changing close_to_tray in home_b and then toggling language in home_a must not clobber doc["prefs"]
+            store_b.update_prefs({"close_to_tray": True})
+            store_a.update_prefs({"language": "en"})
+            raw_doc2 = json.loads(Path(state_path).read_text(encoding="utf-8"))
+            self.assertEqual(raw_doc2["prefs"], {"close_to_tray": True, "tray_hint_shown": True})
+            self.assertEqual(store_a.load_prefs()["close_to_tray"], False)
+            self.assertEqual(store_a.load_prefs()["language"], "en")
+
+    def test_update_prefs_surfaces_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mh-state-fail-") as tmp:
+            state_path = os.path.join(tmp, "desktop_state.json")
+            home_a = os.path.join(tmp, "home-a")
+            os.makedirs(home_a)
+            store = DesktopStateStore(home_a, path=state_path)
+            self.assertIsNotNone(store.update_prefs({"close_to_tray": False, "language": "zh-CN"}))
+
+            with mock.patch.object(store, "_write_raw_locked", return_value=False):
+                res = store.update_prefs({"language": "en"})
+            self.assertIsNone(res)
+            self.assertEqual(
+                store.load_prefs(),
+                {"close_to_tray": False, "tray_hint_shown": False, "language": "zh-CN"},
+            )
+
 
 class TestWin32CredVault(unittest.TestCase):
     def test_posix_is_not_supported_by_default(self) -> None:
