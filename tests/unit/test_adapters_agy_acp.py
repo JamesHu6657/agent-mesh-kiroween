@@ -520,6 +520,190 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         # Review2 P3-5: unused _redact_obj helper removed
         self.assertFalse(hasattr(acp_client, "_redact_obj"))
 
+    def test_edit_profile_working_dir_keys_do_not_bypass_containment_or_move(self) -> None:
+        # Review4 P1-1: working-directory/context keys must never satisfy target paths,
+        # count as move endpoints, or let subdirectory cwd + relative symlink escape worktree.
+        in_a = os.path.join(self.worktree, "src", "a.py")
+        sub_dir = os.path.join(self.worktree, "sub")
+        nested_dir = os.path.join(sub_dir, "nested")
+        outside_dir = os.path.join(self.tmp, "outside_dir")
+        os.makedirs(nested_dir, exist_ok=True)
+        os.makedirs(outside_dir, exist_ok=True)
+
+        # 1. Missing-target fail-open: cwd / workdir / workingDirectory / baseDir / directory / customDir alone
+        for ctx_key in (
+            "cwd",
+            "workdir",
+            "workingDirectory",
+            "working_dir",
+            "baseDir",
+            "rootDir",
+            "workspaceDir",
+            "directory",
+            "folder",
+            "customDir",
+        ):
+            for kind in ("edit", "delete"):
+                d_missing = acp_client.decide_permission(
+                    "edit",
+                    self._params(kind, raw_input={ctx_key: self.worktree, "item": "/etc/passwd"}),
+                    self.worktree,
+                )
+                self.assertFalse(d_missing["allowed"], f"{kind} with only {ctx_key!r} must fail closed")
+                self.assertIn("missing target paths", d_missing["reason"])
+
+        # 2. Non-string or out-of-worktree working-directory keys fail closed even with valid target path
+        for bad_ctx in (
+            {"cwd": 123, "path": in_a},
+            {"cwd": True, "path": in_a},
+            {"workingDirectory": [self.worktree], "path": in_a},
+            {"baseDir": {"path": self.worktree}, "path": in_a},
+            {"cwd": outside_dir, "path": in_a},
+            {"workingDirectory": "../outside_dir", "path": in_a},
+        ):
+            d_bad = acp_client.decide_permission(
+                "edit",
+                self._params("edit", raw_input=bad_ctx),
+                self.worktree,
+            )
+            self.assertFalse(d_bad["allowed"], f"bad context {bad_ctx!r} must fail closed")
+
+        # 3. Single-endpoint move fail-open: working-directory key must NOT count as second move endpoint
+        for bad_move in (
+            {"cwd": self.worktree, "from": "a.py"},
+            {"workdir": self.worktree, "from": "a.py"},
+            {"workingDirectory": self.worktree, "to": "b.py"},
+            {"baseDir": self.worktree, "from": "a.py"},
+            {"directory": self.worktree, "from": "a.py"},
+            {"cwd": sub_dir, "paths": ["a.py", os.path.join(sub_dir, "a.py")]},
+        ):
+            d_mv = acp_client.decide_permission(
+                "edit",
+                self._params("move", raw_input=bad_move),
+                self.worktree,
+            )
+            self.assertFalse(d_mv["allowed"], f"move {bad_move!r} must fail closed")
+
+        # 4. Subdirectory cwd + relative symlink escape (POSIX) & parent traversal escape
+        if sys.platform != "win32":
+            os.symlink(outside_dir, os.path.join(sub_dir, "escape"))
+            os.symlink(outside_dir, os.path.join(nested_dir, "escape"))
+            for tc_kwargs in (
+                {"raw_input": {"cwd": sub_dir, "path": "escape/pwn.txt"}},
+                {"raw_input": {"workingDirectory": sub_dir, "path": "escape/pwn.txt"}},
+                {"raw_input": {"baseDir": sub_dir, "path": "escape/pwn.txt"}},
+                {"raw_input": {"directory": sub_dir, "path": "escape/pwn.txt"}},
+                {"raw_input": {"cwd": "sub", "path": "escape/pwn.txt"}},
+                {"raw_input": {"cwd": sub_dir}, "locations": [{"path": "escape/pwn.txt"}]},
+                {
+                    "raw_input": {"cwd": sub_dir},
+                    "content": [{"type": "diff", "path": "escape/pwn.txt", "newText": "bad"}],
+                },
+                {"raw_input": {"cwd": sub_dir, "edits": [{"cwd": "nested", "path": "escape/pwn.txt"}]}},
+            ):
+                d_esc = acp_client.decide_permission(
+                    "edit",
+                    self._params("edit", **tc_kwargs),
+                    self.worktree,
+                )
+                self.assertFalse(d_esc["allowed"], f"symlink escape {tc_kwargs!r} must be denied")
+
+            d_mv_esc = acp_client.decide_permission(
+                "edit",
+                self._params("move", raw_input={"cwd": sub_dir, "from": "a.py", "to": "escape/pwn.txt"}),
+                self.worktree,
+            )
+            self.assertFalse(d_mv_esc["allowed"])
+
+        # Relative parent traversal under subdirectory cwd still denied (could escape if tool ignores cwd)
+        d_trav = acp_client.decide_permission(
+            "edit",
+            self._params("edit", raw_input={"cwd": sub_dir, "path": "../outside.txt"}),
+            self.worktree,
+        )
+        self.assertFalse(d_trav["allowed"])
+
+        # 5. Legitimate in-worktree cwd + safe relative target paths remain allowed
+        d_ok_edit = acp_client.decide_permission(
+            "edit",
+            self._params("edit", raw_input={"cwd": sub_dir, "path": "ok.py"}),
+            self.worktree,
+        )
+        self.assertTrue(d_ok_edit["allowed"], d_ok_edit)
+        d_ok_move = acp_client.decide_permission(
+            "edit",
+            self._params("move", raw_input={"cwd": sub_dir, "from": "a.py", "to": "b.py"}),
+            self.worktree,
+        )
+        self.assertTrue(d_ok_move["allowed"], d_ok_move)
+
+    def test_edit_profile_bool_flag_prefixes_still_check_string_and_nonbool_paths(self) -> None:
+        # Review4 P1-2: _BOOL_FLAG_PREFIXES keys may only be skipped when their value is a bool.
+        in_a = os.path.join(self.worktree, "src", "a.py")
+
+        for key in (
+            "deleteFile",
+            "createFile",
+            "removePath",
+            "overwriteFile",
+            "ignorePath",
+            "skipFile",
+            "keepFile",
+            "preserveFile",
+            "allowPath",
+            "requireFile",
+            "followPath",
+            "isPath",
+            "hasFile",
+            "createDirectory",
+            "deleteDir",
+        ):
+            d_esc = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_a}], raw_input={key: self.outside}),
+                self.worktree,
+            )
+            self.assertFalse(d_esc["allowed"], f"{key}={self.outside!r} must be denied")
+
+        # Non-bool, non-string values on prefixed path keys fail closed as malformed
+        for bad_raw in (
+            {"deleteFile": 123},
+            {"createFile": [self.outside]},
+            {"removePath": {"path": self.outside}},
+            {"createDirectory": 42},
+        ):
+            d_bad = acp_client.decide_permission(
+                "edit",
+                self._params("edit", locations=[{"path": in_a}], raw_input=bad_raw),
+                self.worktree,
+            )
+            self.assertFalse(d_bad["allowed"], f"non-bool {bad_raw!r} must fail closed")
+
+        # Legitimate boolean flags remain allowed
+        d_bool_ok = acp_client.decide_permission(
+            "edit",
+            self._params(
+                "edit",
+                raw_input={
+                    "path": in_a,
+                    "deleteFile": False,
+                    "createFile": True,
+                    "overwriteFile": True,
+                    "createDirectory": True,
+                },
+            ),
+            self.worktree,
+        )
+        self.assertTrue(d_bool_ok["allowed"], d_bool_ok)
+
+        # In-worktree string target under deleteFile is allowed
+        d_del_ok = acp_client.decide_permission(
+            "edit",
+            self._params("delete", raw_input={"deleteFile": in_a}),
+            self.worktree,
+        )
+        self.assertTrue(d_del_ok["allowed"], d_del_ok)
+
     def test_find_model_config_option_continues_past_non_list_options(self) -> None:
         # P3-4: first matching model option has non-list options; second valid option must still be found
         sess_res = {
@@ -1730,6 +1914,218 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         ping_entries = [m for m in trace if "ping_reply" in m]
         self.assertEqual(len(ping_entries), 1)
         self.assertEqual(ping_entries[0]["ping_reply"]["error"]["code"], -32601)
+
+    def test_split_chunk_secrets_in_agent_thought_chunk_redacted_and_excluded_from_final_text(self) -> None:
+        # Review4 P2: agent_thought_chunk must be buffered through a dedicated StreamRedactor
+        # so split-chunk secrets never leak to acp-events.jsonl or stdout and never pollute final_text.
+        exact_tok = "mesh-exact-thought-token-9876543210"
+        captured = io.StringIO()
+        with mock.patch.dict(os.environ, {"MESH_TOKEN": exact_tok}, clear=False), \
+                mock.patch.object(sys, "stdout", captured):
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="thought secret",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=10.0,
+                emit_stdout=True,
+                env=_base_env({
+                    "FAKE_ACP_MODE": "secret_split_thought_chunks",
+                    "FAKE_ACP_SECRET_VAL": exact_tok,
+                }),
+            )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(doc["final_text"], "clean answer")
+        events_raw = Path(self.run_dir, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+        result_raw = Path(self.run_dir, acp_client.ACP_RESULT_FILENAME).read_text(encoding="utf-8")
+        stdout_raw = captured.getvalue()
+
+        for leaked in (
+            "sk-ant-api03-",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+            exact_tok,
+            exact_tok[: len(exact_tok) // 2],
+            exact_tok[len(exact_tok) // 2 :],
+            "thoughtpass_secret_999",
+        ):
+            self.assertNotIn(leaked, events_raw, f"thought secret leaked in acp-events.jsonl: {leaked}")
+            self.assertNotIn(leaked, result_raw, f"thought secret leaked in acp-result.json: {leaked}")
+            self.assertNotIn(leaked, stdout_raw, f"thought secret leaked in stdout: {leaked}")
+
+        # Thought updates WERE recorded (redacted) in events log, without being appended to final_text
+        thought_events = [
+            json.loads(line)
+            for line in events_raw.splitlines()
+            if line.strip()
+            and json.loads(line).get("event") == "session_update"
+            and json.loads(line).get("params", {}).get("update", {}).get("sessionUpdate") == "agent_thought_chunk"
+        ]
+        self.assertTrue(thought_events)
+        combined_thought = "".join(
+            ev["params"]["update"]["content"]["text"] for ev in thought_events
+        )
+        self.assertIn("[REDACTED]", combined_thought)
+        self.assertIn("end_thought", combined_thought)
+
+    def test_large_prompt_stdin_write_enforces_timeout_and_sigterm(self) -> None:
+        # Review4 P3-1: large prompt (>pipe buffer) must enforce timeout_s and SIGTERM
+        # when child stalls without reading stdin right after session/new.
+        large_prompt = "P" * (512 * 1024)
+
+        # 1. Timeout during large session/prompt write
+        t0 = time.monotonic()
+        rc_t, doc_t = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text=large_prompt,
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=0.45,
+            cancel_grace_s=0.1,
+            env=_base_env({"FAKE_ACP_MODE": "stall_after_session_new"}),
+        )
+        elapsed_t = time.monotonic() - t0
+        self.assertEqual(rc_t, 124, doc_t)
+        self.assertEqual(doc_t["error_kind"], "timeout")
+        self.assertLess(elapsed_t, 3.0, f"large prompt write timeout stalled for {elapsed_t:.2f}s")
+
+        # 2. SIGTERM during large session/prompt write (POSIX)
+        if sys.platform != "win32":
+            timer = threading.Timer(0.25, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            timer.start()
+            t1 = time.monotonic()
+            try:
+                rc_s, doc_s = acp_client.run_acp_session(
+                    agent_argv=_fake_agent_argv(),
+                    prompt_text=large_prompt,
+                    cwd=self.ws,
+                    run_dir=self.run_dir,
+                    profile="readonly",
+                    timeout_s=10.0,
+                    cancel_grace_s=0.1,
+                    env=_base_env({"FAKE_ACP_MODE": "stall_after_session_new"}),
+                )
+            finally:
+                timer.cancel()
+            elapsed_s = time.monotonic() - t1
+            self.assertEqual(rc_s, 143, doc_s)
+            self.assertEqual(doc_s["error_kind"], "terminated")
+            self.assertLess(elapsed_s, 3.0, f"large prompt write SIGTERM stalled for {elapsed_s:.2f}s")
+
+        # 3. Windows writer-thread path: timeout skips closing proc.stdin while writer thread is alive
+        unblock = threading.Event()
+        fake_stdin = mock.MagicMock()
+        fake_stdin.fileno.return_value = 9999
+        fake_stdout = mock.MagicMock()
+        fake_stdout.readline.return_value = b""
+        fake_stderr = mock.MagicMock()
+        fake_stderr.read.return_value = b""
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = fake_stdin
+        fake_proc.stdout = fake_stdout
+        fake_proc.stderr = fake_stderr
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+
+        orig_os_write = os.write
+
+        def blocking_os_write(fd: int, data: Any) -> int:
+            if fd != 9999:
+                return orig_os_write(fd, data)
+            unblock.wait(timeout=5.0)
+            raise BrokenPipeError("unblocked after test")
+
+        terminate_calls: List[Dict[str, Any]] = []
+
+        def spy_terminate(proc: Any, job: Any, **kw: Any) -> None:
+            terminate_calls.append(dict(kw))
+
+        try:
+            with mock.patch.object(acp_client.sys, "platform", "win32"), \
+                    mock.patch.object(acp_client, "_can_use_win_jobs", return_value=False), \
+                    mock.patch("mesh.adapters.acp_client.plat_perms.fchmod_private"), \
+                    mock.patch(
+                        "mesh.adapters.acp_client.open_regular_nofollow",
+                        side_effect=lambda p, fl, mode=0o600, label="": os.open(p, fl, mode),
+                    ), \
+                    mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc), \
+                    mock.patch("mesh.adapters.acp_client.os.write", side_effect=blocking_os_write), \
+                    mock.patch("mesh.adapters.acp_client._terminate_child", side_effect=spy_terminate):
+                rc_w, doc_w = acp_client.run_acp_session(
+                    agent_argv=["fake"],
+                    prompt_text="hi",
+                    cwd=self.ws,
+                    run_dir=self.run_dir,
+                    profile="readonly",
+                    timeout_s=0.15,
+                    handshake_timeout_s=0.15,
+                    env=_base_env(),
+                )
+        finally:
+            unblock.set()
+        self.assertEqual(rc_w, 124, doc_w)
+        self.assertEqual(doc_w["error_kind"], "timeout")
+        self.assertEqual(len(terminate_calls), 1)
+        self.assertFalse(terminate_calls[0].get("close_stdin"))
+        fake_stdin.close.assert_not_called()
+
+    def test_newline_free_stream_emits_stdout_activity_heartbeat_without_leaking_secrets(self) -> None:
+        # Review4 P3-2: slow newline-free agent_message_chunk stream must emit rate-limited,
+        # secret-free JSONL activity heartbeats to stdout before turn completion.
+        recorded_stdout: List[tuple[float, str]] = []
+
+        class _RecordingStdout:
+            encoding = "utf-8"
+
+            def write(self, s: str) -> int:
+                recorded_stdout.append((time.monotonic(), s))
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+        with mock.patch.object(sys, "stdout", _RecordingStdout()):
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="slow stream",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=10.0,
+                heartbeat_interval_s=0.05,
+                emit_stdout=True,
+                env=_base_env({
+                    "FAKE_ACP_MODE": "slow_newline_free_chunks",
+                    "FAKE_ACP_CHUNK_DELAY_S": "0.08",
+                }),
+            )
+        self.assertEqual(rc, 0, doc)
+        self.assertIn("hello ", doc["final_text"])
+        self.assertIn("world", doc["final_text"])
+        self.assertIn("[REDACTED]", doc["final_text"])
+        self.assertNotIn("sk-ant-api03-", doc["final_text"])
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890", doc["final_text"])
+
+        # Every stdout line must be valid JSONL and never leak the split secret
+        parsed_stdout_lines: List[Dict[str, Any]] = []
+        stdout_text = "".join(s for _, s in recorded_stdout)
+        self.assertNotIn("sk-ant-", stdout_text)
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890", stdout_text)
+        for line in stdout_text.splitlines():
+            parsed_stdout_lines.append(json.loads(line))
+
+        heartbeat_idxs = [i for i, ev in enumerate(parsed_stdout_lines) if ev.get("event") == "stream_activity"]
+        finished_idxs = [i for i, ev in enumerate(parsed_stdout_lines) if ev.get("event") == "prompt_finished"]
+        self.assertTrue(heartbeat_idxs, f"expected stream_activity heartbeat in stdout: {parsed_stdout_lines}")
+        self.assertTrue(finished_idxs)
+        self.assertLess(heartbeat_idxs[0], finished_idxs[0])
+
+        # Heartbeats must stay stdout-only and not pollute acp-events.jsonl
+        events_raw = Path(self.run_dir, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+        self.assertNotIn("stream_activity", events_raw)
+        self.assertNotIn("sk-ant-", events_raw)
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890", events_raw)
 
     def test_events_writer_symlink_returns_error_result_without_raising(self) -> None:
         # Review2 P3-5: pre-planted symlink at acp-events.jsonl fails closed into acp-result.json

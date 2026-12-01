@@ -78,6 +78,20 @@ def _send_chunk(session_id: str, text: str) -> None:
     })
 
 
+def _send_thought_chunk(session_id: str, text: str) -> None:
+    _send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+
 def main() -> int:
     mode = os.environ.get("FAKE_ACP_MODE", "happy")
     advertise_model = os.environ.get("FAKE_ACP_ADVERTISE_MODEL") == "1"
@@ -180,6 +194,10 @@ def main() -> int:
                 _send({"jsonrpc": "2.0", "id": req_id, "result": res, "error": None})
                 continue
             _send({"jsonrpc": "2.0", "id": req_id, "result": res})
+            if mode == "stall_after_session_new":
+                # Simulate an agent that stops reading stdin immediately after session/new.
+                time.sleep(30)
+                return 0
             continue
 
         if method == "session/set_config_option":
@@ -372,6 +390,31 @@ def main() -> int:
                 _send_chunk(session_id, f"{mesh_tok[mid:]}\n")
                 _send_chunk(session_id, "url=https://alice:splitpass_")
                 _send_chunk(session_id, "secret_999@example.com/repo tail")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "secret_split_thought_chunks":
+                mesh_tok = os.environ.get("FAKE_ACP_SECRET_VAL", "mesh-exact-token-9876543210")
+                mid = len(mesh_tok) // 2
+                _send_thought_chunk(session_id, "thinking sk-ant-")
+                _send_thought_chunk(session_id, "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 ")
+                _send_thought_chunk(session_id, f"exact={mesh_tok[:mid]}")
+                _send_thought_chunk(session_id, f"{mesh_tok[mid:]}\n")
+                _send_thought_chunk(session_id, "url=https://alice:thoughtpass_")
+                _send_thought_chunk(session_id, "secret_999@example.com/repo end_thought")
+                _send_chunk(session_id, "clean answer")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "slow_newline_free_chunks":
+                delay_s = float(os.environ.get("FAKE_ACP_CHUNK_DELAY_S", "0.08"))
+                _send_chunk(session_id, "hello ")
+                time.sleep(delay_s)
+                _send_chunk(session_id, "sk-ant-")
+                time.sleep(delay_s)
+                _send_chunk(session_id, "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 ")
+                time.sleep(delay_s)
+                _send_chunk(session_id, "world")
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
                 continue
 
