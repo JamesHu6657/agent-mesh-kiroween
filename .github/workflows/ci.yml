@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (full test suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run full test suite
+        run: bash scripts/test.sh
+
+  windows:
+    name: Windows (unit)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      MESH_TEST_JOBS: "6"
+    steps:
+      - name: Configure Git for Windows long paths and LF preservation
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Exclude runner TEMP from Defender real-time scan (best-effort)
+        shell: pwsh
+        continue-on-error: true
+        run: Add-MpPreference -ExclusionPath $env:TEMP
+      - name: Verify hashlib.scrypt production parameters
+        run: >-
+          python -c "import hashlib; d = hashlib.scrypt(b'ci-scrypt-probe', salt=b'0123456789abcdef', n=32768, r=8, p=1, maxmem=64*1024*1024, dklen=64); assert len(d) == 64"
+      - name: Run unit tier (integration + recovery run on a Windows VM before merges)
+        run: python tests/run_tier.py tests/unit
+      - name: Verify desktop assets and pyproject packaging metadata
+        run: |
+          python -m mesh.desktop.app --check
+          python -c "import tomllib; d = tomllib.load(open('pyproject.toml', 'rb')); p = d['project']; assert 'classifiers' in p and 'classifiers' not in p.get('optional-dependencies', {})"
