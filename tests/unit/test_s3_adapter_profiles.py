@@ -26,18 +26,17 @@ from mesh.daemon.handlers.adapter import handle_adapter_list, handle_adapter_pro
 from mesh.daemon.handlers.agent import handle_agent_create
 from mesh.daemon.handlers.base import HandlerContext
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
 def _make_user_ctx(conn, home: str, cmd: str, args: dict, *, testing_mode: bool = True) -> HandlerContext:
     row = conn.execute("SELECT id, name FROM principals WHERE kind = 'user' LIMIT 1;").fetchone()
-    return HandlerContext(
-        conn=conn,
-        home=home,
-        cmd=cmd,
-        args=args,
+    return make_test_ctx(
+        conn,
+        home,
+        cmd,
+        args,
         principal={"id": row["id"], "kind": "user", "name": row["name"]},
-        actor_kind="user",
-        via="direct",
         request_id="req_s3_test",
         k_user=b"k" * 32,
         testing_mode=testing_mode,

@@ -11,24 +11,11 @@ import unittest
 import mesh.constants as c
 from mesh.core.paths import mesh_cli_argv
 from mesh.platform import ipc as plat_ipc
-from tests.helpers import MeshHarness
+from tests.helpers import MeshHarness, raw_socket_call as _raw_socket_call
 from tests.stubs import _write_python_stub
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-def _raw_socket_call(sock_path: str, payload: bytes) -> dict:
-    with plat_ipc.connect_endpoint(sock_path, timeout=10.0) as s:
-        s.settimeout(10.0)
-        s.sendall(payload)
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-    return json.loads(buf.decode("utf-8").splitlines()[0])
 
 
 class TestBatch7G5Integration(unittest.TestCase):
@@ -39,14 +26,7 @@ class TestBatch7G5Integration(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tok_dir, True)
 
     def _create_agent(self, name: str, *, can_lead: bool = False) -> str:
-        args = ["agent", "create", "--name", name, "--adapter", "none", "--delivery", "inbox", "--max-concurrency", "1"]
-        if can_lead:
-            args.append("--can-lead")
-        rc, resp = self.harness.cli(*args, user=True)
-        self.assertEqual(rc, 0, resp)
-        rc, tresp = self.harness.cli("agent", "token", "issue", name, user=True)
-        self.assertEqual(rc, 0, tresp)
-        return tresp["data"]["token"]
+        return self.harness.create_agent(name, can_lead=can_lead, default_launch_models=None)
 
     def _run_setup_with_passphrase(self, home: str, passphrase: str, *extra: str) -> tuple:
         if sys.platform == "win32":

@@ -14,6 +14,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -23,15 +28,30 @@ GIT_ENV = {
 }
 
 
-def run_git(cwd, *args, check=True):
+def run_git(cwd, *args, check=True, env_extra=None):
+    env = dict(os.environ, **GIT_ENV)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
-        env=dict(os.environ, **GIT_ENV),
+        env=env,
         capture_output=True,
         text=True,
         check=check,
     )
+
+
+def flock_held(path, *, create=False):
+    flags = (os.O_CREAT | os.O_RDWR) if create else os.O_RDWR
+    fd = os.open(path, flags, 0o600) if create else os.open(path, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 
 def write_text(path, text, mode=None):

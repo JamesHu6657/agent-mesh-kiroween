@@ -5,11 +5,10 @@ import asyncio
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import unittest
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from unittest import mock
 
 import mesh.constants as c
@@ -29,30 +28,11 @@ from mesh.daemon.handlers.task import (
 )
 from mesh.daemon.server import DaemonServer
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
-def _make_ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: Dict[str, Any],
-    *,
-    principal: Optional[Dict[str, Any]] = None,
-    actor_kind: str = "user",
-    via: str = "direct",
-    request_id: str = "req_1",
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal=principal or {"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind=actor_kind,
-        via=via,
-        request_id=request_id,
-        home=home,
-        cmd=cmd,
-        args=args,
-        testing_mode=True,
-    )
+def _make_ctx(*args: Any, request_id: str = "req_1", **kwargs: Any) -> HandlerContext:
+    return make_test_ctx(*args, request_id=request_id, **kwargs)
 
 
 def _setup_git_repo(path: str) -> None:

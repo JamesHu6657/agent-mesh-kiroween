@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 from mesh.cli.main import main as mesh_cli_main
 from mesh.client import MeshClient
@@ -97,6 +97,176 @@ def cli_popen_argv(
         harness._with_direct_pythonpath(out_env)
         return mesh_cli_argv("--home", harness.home, *args), out_env
     return [harness.bin_mesh, "--home", harness.home, *args], out_env
+
+
+def wait_until(pred: Callable[[], Any], timeout: float = 10.0, step: float = 0.02) -> bool:
+    """Poll *pred* every *step* seconds until truthy or *timeout* elapses."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
+
+
+def make_test_ctx(
+    conn: sqlite3.Connection,
+    home: str,
+    cmd: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    principal: Optional[Dict[str, Any]] = None,
+    principal_id: str = "usr_1",
+    principal_name: Optional[str] = None,
+    actor_kind: str = "user",
+    via: str = "direct",
+    request_id: str = "req_test",
+    dry_run: bool = False,
+    testing_mode: bool = True,
+    k_user: Optional[bytes] = None,
+    approval: Optional[str] = None,
+    credential_id: Optional[str] = None,
+    relayed_by: Optional[str] = None,
+    user_statement: Optional[str] = None,
+    evidence_ref: Optional[str] = None,
+    idempotency: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Build a ``HandlerContext`` for direct unit-testing of daemon handlers."""
+    from mesh.daemon.handlers.base import HandlerContext
+
+    if principal is None:
+        if principal_name is None:
+            principal_name = "user" if actor_kind == "user" else ("lead1" if principal_id == "agt_lead" else "worker1")
+        principal = {"id": principal_id, "kind": actor_kind, "name": principal_name}
+    ctx = HandlerContext(
+        conn=conn,
+        principal=principal,
+        actor_kind=actor_kind,
+        via=via,
+        request_id=request_id,
+        home=home,
+        cmd=cmd,
+        args={} if args is None else args,
+        dry_run=dry_run,
+        k_user=k_user,
+        testing_mode=testing_mode,
+        approval=approval,
+        credential_id=credential_id,
+        relayed_by=relayed_by,
+        user_statement=user_statement,
+        evidence_ref=evidence_ref,
+    )
+    if idempotency is not None:
+        ctx.idempotency = idempotency  # type: ignore[attr-defined]
+    return ctx
+
+
+def setup_home_and_db(
+    tmp: str,
+    *,
+    subdirs: Tuple[str, ...] = ("workspaces", "run", "runs"),
+    ts: Optional[str] = "2026-01-01T00:00:00.000Z",
+    boot_id: Optional[str] = None,
+    agents: Optional[List[Dict[str, Any]]] = None,
+    project: Optional[Dict[str, Any]] = None,
+    lead_assignment: Optional[Tuple[str, str, str]] = None,
+    row_factory: bool = False,
+) -> Tuple[str, sqlite3.Connection]:
+    """Create ``<tmp>/home`` + subdirs, init ``mesh.db``, and seed principals/agents/project."""
+    from mesh.core.clock import now_iso_utc
+    from mesh.core.db import init_db, transaction
+
+    home = os.path.join(tmp, "home")
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    for sub in subdirs:
+        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
+    conn = init_db(os.path.join(home, "mesh.db"))
+    if row_factory:
+        conn.row_factory = sqlite3.Row
+    now = now_iso_utc() if ts is None else ts
+    with transaction(conn):
+        if boot_id is not None:
+            conn.execute(
+                "INSERT INTO boots (id, pid, started_at, crashed) VALUES (?, ?, ?, 0);",
+                (boot_id, os.getpid(), now),
+            )
+        conn.execute(
+            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
+            (now,),
+        )
+        for ag in agents or ():
+            conn.execute(
+                "INSERT INTO principals (id, kind, name, created_at) VALUES (?, 'agent', ?, ?);",
+                (ag["id"], ag["name"], now),
+            )
+            conn.execute(
+                "INSERT INTO agents (id, adapter, delivery, can_lead, capabilities_json, max_concurrency, "
+                "default_profile, max_unapproved_profile, default_model, allowed_models_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    ag["id"],
+                    ag.get("adapter", "none"),
+                    ag.get("delivery", "inbox"),
+                    ag.get("can_lead", 0),
+                    ag.get("capabilities_json", '["intake"]'),
+                    ag.get("max_concurrency", 1),
+                    ag.get("default_profile", "edit"),
+                    ag.get("max_unapproved_profile", "dev"),
+                    ag.get("default_model"),
+                    ag.get("allowed_models_json", "[]"),
+                    now,
+                    now,
+                ),
+            )
+        if project is not None:
+            p = project
+            conn.execute(
+                "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, integration_branch, "
+                "base_commit, created_by, created_via, version, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'usr_1', ?, ?, ?, ?);",
+                (
+                    p.get("id", "prj_1"),
+                    p.get("name", "P"),
+                    p.get("goal", "G"),
+                    p.get("status", "active"),
+                    p.get("repo_path"),
+                    p.get("base_branch"),
+                    p.get("integration_branch"),
+                    p.get("base_commit"),
+                    p.get("created_via", "direct"),
+                    p.get("version", 1),
+                    now,
+                    now,
+                ),
+            )
+        if lead_assignment is not None:
+            la_id, la_prj, la_agt = lead_assignment
+            conn.execute(
+                "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
+                "VALUES (?, ?, ?, 'usr_1', 'direct', ?);",
+                (la_id, la_prj, la_agt, now),
+            )
+    return home, conn
+
+
+def raw_socket_call(
+    sock_path: str,
+    payload: Union[bytes, Dict[str, Any]],
+    *,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """Send a single NDJSON payload (raw bytes or JSON-serializable dict) to *sock_path*."""
+    wire = payload if isinstance(payload, (bytes, bytearray)) else (json.dumps(payload) + "\n").encode("utf-8")
+    with plat_ipc.connect_endpoint(sock_path, timeout=timeout) as s:
+        s.settimeout(timeout)
+        s.sendall(wire)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8").splitlines()[0])
 
 
 class HungIpcServer:
@@ -629,6 +799,122 @@ class MeshHarness:
     def init(self) -> Tuple[int, Dict[str, Any]]:
         """Run mesh init."""
         return self.cli("init", user=True)
+
+    def create_agent(
+        self,
+        name: str,
+        adapter: str = "none",
+        delivery: str = "inbox",
+        can_lead: bool = False,
+        capabilities: Optional[List[str]] = None,
+        allowed_models: Optional[List[str]] = None,
+        default_model: Optional[str] = None,
+        allowed_efforts: Optional[List[str]] = None,
+        default_effort: Optional[str] = None,
+        default_profile: Optional[str] = None,
+        max_unapproved_profile: Optional[str] = None,
+        max_concurrency: int = 1,
+        *,
+        use_setup_cli: bool = False,
+        default_launch_models: Optional[Tuple[List[str], Optional[str]]] = (["m-a", "m-b"], "m-a"),
+        token_file_ext: Optional[str] = None,
+        token_ttl: Optional[str] = None,
+    ) -> str:
+        """Register an agent via CLI and return its issued token."""
+        if delivery == "launch" and default_launch_models is not None:
+            if allowed_models is None:
+                allowed_models = list(default_launch_models[0])
+            if default_model is None and default_launch_models[1] is not None:
+                default_model = default_launch_models[1]
+
+        args = [
+            "agent", "create",
+            "--name", name,
+            "--adapter", adapter,
+            "--delivery", delivery,
+            "--max-concurrency", str(max_concurrency),
+        ]
+        if can_lead:
+            args.append("--can-lead")
+        for cap in capabilities or ():
+            args.extend(["--capability", cap])
+        for m in allowed_models or ():
+            args.extend(["--allowed-model", m])
+        if default_model:
+            args.extend(["--default-model", default_model])
+        for ef in allowed_efforts or ():
+            args.extend(["--allowed-effort", ef])
+        if default_effort:
+            args.extend(["--default-effort", default_effort])
+        if default_profile:
+            args.extend(["--default-profile", default_profile])
+        if max_unapproved_profile:
+            args.extend(["--max-unapproved-profile", max_unapproved_profile])
+
+        run_cli = self.setup_cli if use_setup_cli else self.cli
+        rc, resp = run_cli(*args, user=True)
+        assert rc == 0, f"agent create {name} failed: {resp}"
+
+        tok_args = ["agent", "token", "issue", name]
+        if token_ttl:
+            tok_args.extend(["--expires-in", token_ttl])
+        rc_tok, tok_resp = run_cli(*tok_args, user=True)
+        assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
+        token = tok_resp["data"]["token"]
+
+        if token_file_ext:
+            tok_dir = os.path.join(self.home, "tokens")
+            os.makedirs(tok_dir, mode=0o700, exist_ok=True)
+            tok_path = os.path.join(tok_dir, f"{name}{token_file_ext}")
+            with open(tok_path, "w", encoding="utf-8") as f:
+                f.write(token)
+            plat_perms.set_private_file_acl(tok_path)
+
+        return token
+
+    def rpc_user(
+        self,
+        client: MeshClient,
+        cmd: str,
+        args: Optional[Dict[str, Any]] = None,
+        *,
+        approval: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send a user-authenticated RPC request over *client*."""
+        req: Dict[str, Any] = {
+            "v": 1,
+            "cmd": cmd,
+            "args": args or {},
+            "auth": {"type": "user", "passphrase": self.passphrase},
+        }
+        if approval:
+            req["approval"] = approval
+        return client.send_request(req)
+
+    def rpc_token(
+        self,
+        client: MeshClient,
+        token: str,
+        cmd: str,
+        args: Optional[Dict[str, Any]] = None,
+        *,
+        approval: Optional[str] = None,
+        relayed: bool = False,
+        user_statement: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send an agent-token-authenticated RPC request over *client*."""
+        req: Dict[str, Any] = {
+            "v": 1,
+            "cmd": cmd,
+            "args": args or {},
+            "auth": {"type": "token", "token": token},
+        }
+        if approval:
+            req["approval"] = approval
+        if relayed:
+            req["relayed"] = True
+            req["user_statement"] = user_statement or "User confirmed via relay"
+        return client.send_request(req)
 
     def start_daemon(self, extra_env: Optional[Dict[str, str]] = None, ready_timeout: Optional[float] = None,
                      wait_ready: bool = True) -> None:

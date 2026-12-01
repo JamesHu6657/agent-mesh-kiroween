@@ -14,24 +14,11 @@ import mesh.constants as c
 from mesh.core.invariants import check_invariants
 from mesh.platform import ipc as plat_ipc, paths as plat_paths, perms as plat_perms, pipe_pump
 from scripts.coord import reap_daemons
-from tests.helpers import MeshHarness
+from tests.helpers import MeshHarness, raw_socket_call as _raw_socket_call
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN_MESH = os.path.join(REPO_ROOT, "bin", "mesh.cmd" if sys.platform == "win32" else "mesh")
-
-
-def _raw_socket_call(sock_path: str, payload: dict) -> dict:
-    with plat_ipc.connect_endpoint(sock_path, timeout=10.0) as s:
-        s.settimeout(10.0)
-        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-    return json.loads(buf.decode("utf-8").splitlines()[0])
 
 
 class TestBatch7Pr46R3AdapterProbeBinary(unittest.TestCase):

@@ -34,54 +34,15 @@ class TestBatch7PR45R3Integration(unittest.TestCase):
         self.assertEqual(rc, 0, resp)
 
     def _create_repo_project(self, name: str, test_command: str = "none", *, with_gitlink: bool = False):
-        repo = self.fixture.make_k0(name)
-        if with_gitlink:
-            base_sha = self.fixture.head(repo, "main")
-            self.fixture.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base_sha},vendor_sub")
-            os.makedirs(os.path.join(repo, "vendor_sub"), exist_ok=True)
-            self.fixture.git(repo, "commit", "-q", "-m", "add gitlink vendor_sub")
-        rc, resp = self.harness.cli(
-            "project", "create",
-            "--title", f"P-{name}",
-            "--goal", "G",
-            "--criterion", "C1",
-            "--repo", repo,
-            "--base-branch", "main",
-            "--test-command", test_command,
-            "--lead", "lead1",
-            user=True,
-        )
-        self.assertEqual(rc, 0, resp)
-        return repo, resp["data"]["id"]
+        return self.harness.create_repo_project(name, test_command=test_command, with_gitlink=with_gitlink)
 
     def _start_commit_submit_accept(self, prj: str, title: str, fname: str, content: str = None):
-        rc, resp = self.harness.cli(
-            "task", "create", "--project", prj, "--title", title, "--spec", "S",
-            "--assignee", "ibx", token=self.tok_lead1,
+        return self.harness.start_commit_submit_accept(
+            prj, title, fname, content=content, lead_token=self.tok_lead1, ibx_token=self.tok_ibx
         )
-        self.assertEqual(rc, 0, resp)
-        tsk = resp["data"]["id"]
-        rc, st = self.harness.cli("task", "start", tsk, token=self.tok_ibx)
-        self.assertEqual(rc, 0, st)
-        ws = st["data"]["workspace"]
-        with open(os.path.join(ws, fname), "w", encoding="utf-8") as f:
-            f.write(content if content is not None else (fname + "\n"))
-        self.fixture.git(ws, "add", fname)
-        self.fixture.git(ws, "commit", "-m", title, identity=True)
-        rc, sub = self.harness.cli(
-            "task", "submit", tsk, "--run", st["data"]["run_id"], "--fence", str(st["data"]["fence"]),
-            "--summary", "done", token=self.tok_ibx,
-        )
-        self.assertEqual(rc, 0, sub)
-        rc, acc = self.harness.cli("task", "accept", tsk, token=self.tok_lead1)
-        self.assertEqual(rc, 0, acc)
-        return tsk, ws
 
     def _doctor_and_audit_ok(self) -> None:
-        rc_d, resp_d = self.harness.cli("doctor", "--check-invariants", user=True, timeout=60.0)
-        self.assertEqual(rc_d, 0, resp_d)
-        rc_a, resp_a = self.harness.cli("audit", "verify", user=True, timeout=60.0)
-        self.assertEqual(rc_a, 0, resp_a)
+        self.harness.doctor_and_audit_ok()
 
     def test_p1_1_e2e_staged_index_changes_aborted_as_integration_dirty(self) -> None:
         mode_file = os.path.join(self.stubs_dir, "test_mode.txt")

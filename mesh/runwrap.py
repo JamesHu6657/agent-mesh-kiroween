@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from mesh.core.clock import now_iso_utc
 from mesh.core.proc import get_proc_stat
-from mesh.core.redact import StreamRedactor, collect_exact_values, redact
+from mesh.core.redact import StreamRedactor, collect_exact_values
 from mesh.platform import perms, pipe_pump, proc as plat_proc
 from mesh.platform.fs import atomic_replace, open_regular_nofollow
 from mesh.platform.paths import is_reparse_stat
@@ -47,11 +47,6 @@ from mesh.platform.paths import is_reparse_stat
 DEFAULT_LOG_CAP_BYTES = 50 * 1024 * 1024
 ACTIVITY_TOUCH_INTERVAL_S = 1.0
 PIPE_DRAIN_GRACE_S = 5.0
-
-
-def _open_regular_nofollow(path: str, flags: int, mode: int = 0o600, label: str = "file") -> int:
-    """Open a regular file without following symlinks, junctions, or blocking on FIFOs."""
-    return open_regular_nofollow(path, flags, mode, label=label)
 
 
 def atomic_write_json(path: str, obj: Dict[str, Any]) -> None:
@@ -141,7 +136,7 @@ def _pump_stream(
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     log_file = None
     try:
-        fd = _open_regular_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, label="log file")
+        fd = open_regular_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, label="log file")
         try:
             perms.fchmod_private(fd, 0o600)
             log_file = os.fdopen(fd, "wb")
@@ -307,7 +302,6 @@ def _wait_child_win(
                 pass
         return child.wait()
 
-    import ctypes
     from ctypes import wintypes
     from mesh.platform import _win32_ctypes as w32
 
@@ -579,7 +573,7 @@ def run(run_dir: str) -> int:
     if isinstance(delay, (int, float)) and 0 < delay <= 10:
         time.sleep(float(delay))
     activity_path = os.path.join(run_dir, "activity")
-    act_fd = _open_regular_nofollow(
+    act_fd = open_regular_nofollow(
         activity_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600, label="activity file"
     )
     try:

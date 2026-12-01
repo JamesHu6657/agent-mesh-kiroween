@@ -5,7 +5,7 @@ VERDICT: REVISE
 Reviewer: Kiro CLI (Opus 5.5), independent review, 2026-11-06.
 Inputs read: `docs/requirements.md`, `docs/plan.md`, `docs/acceptance-checklist.md`.
 
-**Reviewer limitation (not a plan finding).** In this session every shell command was refused by the harness: `Permission request failed: ... "tool permission approval is not supported in non-interactive mode"`. Reading files outside the repo (e.g. the vibe install under `~/.local/share/uv/tools`) was refused the same way. I therefore could **not** run `droid exec --help`, `agy --help`, `kiro-cli chat --help` or `vibe --help` myself. The help captures in `logs/droid-plan-r1c.sanitized.jsonl` are truncated (`...[+40505 chars]`), so they cannot be used either. The vendor flags in §14.3–§14.6 are therefore reviewed for internal consistency and plausibility only, not against live output. Finding 6 asks for the evidence that would make this check possible.
+**Reviewer limitation (not a plan finding).** In this session every shell command was refused by the harness: `Permission request failed: ... "tool permission approval is not supported in non-interactive mode"`. Reading files outside the repo (e.g. the vibe install under `~/.local/share/uv/tools`) was refused the same way. I therefore could **not** run `droid exec --help`, `agy --help`, `kiro-cli chat --help` or `vibe --help` myself. The help captures in the planning-time droid log (archived in git history) are truncated (`...[+40505 chars]`), so they cannot be used either. The vendor flags in §14.3–§14.6 are therefore reviewed for internal consistency and plausibility only, not against live output. Finding 6 asks for the evidence that would make this check possible.
 
 Overall: the plan is detailed, honest about the same-uid trust limit, and covers every [CONFIRMED] requirement at least at the design level. Several internal contradictions and one security gap must be fixed before an implementer can follow it without guessing.
 
@@ -84,7 +84,7 @@ An implementer who follows §14.2 fails G24. One who follows G24 must guess the 
 
 **Evidence.**
 - §14.10 (unit tier): "`list_models` parsing against **help text captured at planning time and committed as fixtures** (these are real `--help` outputs, not invented)". Checklist N6: "model parsing uses the real help/model outputs captured at planning time".
-- The repository contains only `docs/`, `logs/`, `prompts/` and `.gitignore`. There are no fixtures. The help text in `logs/droid-plan-r1c.sanitized.jsonl` is truncated (`...[+40505 chars]`).
+- The repository contains only `docs/`, `logs/`, `prompts/` and `.gitignore`. There are no fixtures. The help text in the planning-time droid log (archived in git history) is truncated (`...[+40505 chars]`).
 - The planning-time flag claims in §14.3–§14.6 also have no recorded evidence. I could not re-verify them (see the reviewer limitation).
 
 If the implementer writes these fixtures, it may reconstruct or invent them. That is the fake-as-vendor risk that requirement §2 forbids.

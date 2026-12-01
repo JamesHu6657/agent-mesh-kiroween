@@ -1120,13 +1120,6 @@ class DesktopBridge:
                 self._clear_window_resize_state_locked()
         self._push_window_state(True)
 
-    def _set_window_maximized(self, maximized: bool) -> None:
-        """Track native maximize/restore transitions without clobbering bridge-maximized state."""
-        if not maximized:
-            self._on_window_restored()
-            return
-        self._on_window_maximized()
-
     def _on_window_restored(self) -> None:
         """Handle native ``restored`` events (including taskbar restore from minimize).
 

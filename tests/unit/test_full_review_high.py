@@ -7,8 +7,6 @@ import os
 import shutil
 import socket
 import sqlite3
-
-from tests.helpers import fake_peer_creds
 import subprocess
 import tempfile
 import unittest
@@ -35,6 +33,7 @@ from mesh.daemon.merge import _run_merge_pipeline
 from mesh.daemon.server import DaemonServer, idempotency_partition
 from mesh.daemon.supervisor import _task_auto_submit
 from mesh.errors import MeshError
+from tests.helpers import fake_peer_creds, make_test_ctx
 
 
 def _setup_db(tmpdir: str) -> sqlite3.Connection:
@@ -94,17 +93,16 @@ class TestP11ApprovalCrossCheck(unittest.TestCase):
 
     def _ctx(self, cmd: str, args: dict, principal: dict, actor_kind: str, via: str,
              k_user: bytes | None = None) -> HandlerContext:
-        return HandlerContext(
-            conn=self.conn,
+        return make_test_ctx(
+            self.conn,
+            self.tmpdir,
+            cmd,
+            args,
             principal=principal,
             actor_kind=actor_kind,
             via=via,
             request_id=generate_id("req"),
-            home=self.tmpdir,
-            cmd=cmd,
-            args=args,
             k_user=k_user,
-            testing_mode=True,
         )
 
     def test_tampered_expires_at_and_cancelled_direct_approval_rejected(self) -> None:

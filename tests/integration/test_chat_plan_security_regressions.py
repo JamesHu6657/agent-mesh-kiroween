@@ -30,15 +30,7 @@ class TestApprovalSecurityRegressions(unittest.TestCase):
         self.harness.teardown()
 
     def u(self, cmd: str, args: dict = None, *, approval: str = None) -> dict:
-        req = {
-            "v": 1,
-            "cmd": cmd,
-            "args": args or {},
-            "auth": {"type": "user", "passphrase": self.harness.passphrase},
-        }
-        if approval:
-            req["approval"] = approval
-        return self.client.send_request(req)
+        return self.harness.rpc_user(self.client, cmd, args, approval=approval)
 
     def t(
         self,
@@ -50,18 +42,9 @@ class TestApprovalSecurityRegressions(unittest.TestCase):
         relayed: bool = False,
         user_statement: str = None,
     ) -> dict:
-        req = {
-            "v": 1,
-            "cmd": cmd,
-            "args": args or {},
-            "auth": {"type": "token", "token": token},
-        }
-        if approval:
-            req["approval"] = approval
-        if relayed:
-            req["relayed"] = True
-            req["user_statement"] = user_statement or "User confirmed via relay"
-        return self.client.send_request(req)
+        return self.harness.rpc_token(
+            self.client, token, cmd, args, approval=approval, relayed=relayed, user_statement=user_statement
+        )
 
     def agent(
         self,

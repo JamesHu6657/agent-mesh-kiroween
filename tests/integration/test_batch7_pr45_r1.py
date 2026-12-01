@@ -34,43 +34,12 @@ class TestBatch7PR45R1Integration(unittest.TestCase):
         self.assertEqual(rc, 0, resp)
 
     def _create_repo_project(self, name: str, test_command: str = "none"):
-        repo = self.fixture.make_k0(name)
-        rc, resp = self.harness.cli(
-            "project", "create",
-            "--title", f"P-{name}",
-            "--goal", "G",
-            "--criterion", "C1",
-            "--repo", repo,
-            "--base-branch", "main",
-            "--test-command", test_command,
-            "--lead", "lead1",
-            user=True,
-        )
-        self.assertEqual(rc, 0, resp)
-        return repo, resp["data"]["id"]
+        return self.harness.create_repo_project(name, test_command=test_command)
 
     def _start_commit_submit_accept(self, prj: str, title: str, fname: str):
-        rc, resp = self.harness.cli(
-            "task", "create", "--project", prj, "--title", title, "--spec", "S",
-            "--assignee", "ibx", token=self.tok_lead1,
+        return self.harness.start_commit_submit_accept(
+            prj, title, fname, lead_token=self.tok_lead1, ibx_token=self.tok_ibx
         )
-        self.assertEqual(rc, 0, resp)
-        tsk = resp["data"]["id"]
-        rc, st = self.harness.cli("task", "start", tsk, token=self.tok_ibx)
-        self.assertEqual(rc, 0, st)
-        ws = st["data"]["workspace"]
-        with open(os.path.join(ws, fname), "w", encoding="utf-8") as f:
-            f.write(fname + "\n")
-        self.fixture.git(ws, "add", fname)
-        self.fixture.git(ws, "commit", "-m", title, identity=True)
-        rc, sub = self.harness.cli(
-            "task", "submit", tsk, "--run", st["data"]["run_id"], "--fence", str(st["data"]["fence"]),
-            "--summary", "done", token=self.tok_ibx,
-        )
-        self.assertEqual(rc, 0, sub)
-        rc, acc = self.harness.cli("task", "accept", tsk, token=self.tok_lead1)
-        self.assertEqual(rc, 0, acc)
-        return tsk, ws
 
     def test_p1_1_historical_workspaces_root_blocks_repo_registration(self) -> None:
         old_ws = os.path.join(self.fixture.base, "ws_old")

@@ -36,65 +36,38 @@ from mesh.daemon.handlers.run import handle_workspace_prune
 from mesh.daemon.server import DaemonServer
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
-from tests.helpers import fake_peer_creds
+from tests.helpers import fake_peer_creds, make_test_ctx, setup_home_and_db
 from tests.unit import test_merge as tm
 
 # Calls merge.run_merge_pipeline and supervisor.watch_launch_runs scanning real /proc.
 MESH_PROC_LOCK = "shared"
 
 
-def _user_ctx(
-    conn: sqlite3.Connection,
-    home: str,
-    cmd: str,
-    args: dict,
-    dry_run: bool = False,
-    testing_mode: bool = True,
-    k_user: bytes = None,
-) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal={"id": "usr_1", "kind": "user", "name": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id="req_r1",
-        home=home,
-        cmd=cmd,
-        args=args,
-        dry_run=dry_run,
-        testing_mode=testing_mode,
-        k_user=k_user,
-    )
+def _user_ctx(conn: sqlite3.Connection, home: str, cmd: str, args: dict,
+              dry_run: bool = False, testing_mode: bool = True, k_user: bytes = None) -> HandlerContext:
+    return make_test_ctx(conn, home, cmd, args, request_id="req_r1", dry_run=dry_run, testing_mode=testing_mode, k_user=k_user)
 
 
 def _setup_home_and_db(tmp: str):
-    home = os.path.join(tmp, "home")
-    os.makedirs(home, mode=0o700, exist_ok=True)
-    for sub in ("logs", "run", "runs", "workspaces"):
-        os.makedirs(os.path.join(home, sub), mode=0o700, exist_ok=True)
-    conn = init_db(os.path.join(home, "mesh.db"))
-    conn.row_factory = sqlite3.Row
-    now = now_iso_utc()
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO boots (id, pid, started_at, crashed) VALUES ('boot_cur', ?, ?, 0);",
-            (os.getpid(), now),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);",
-            (now,),
-        )
-        conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, default_profile, max_unapproved_profile, "
-            "default_model, allowed_models_json, max_concurrency, created_at, updated_at) "
-            "VALUES ('agt_lead', 'fake', 'launch', 1, 'edit', 'dev', 'model-a', '[\"model-a\"]', 2, ?, ?);",
-            (now, now),
-        )
-    return home, conn
+    return setup_home_and_db(
+        tmp,
+        subdirs=("logs", "run", "runs", "workspaces"),
+        ts=None,
+        boot_id="boot_cur",
+        row_factory=True,
+        agents=[
+            {
+                "id": "agt_lead",
+                "name": "lead1",
+                "adapter": "fake",
+                "delivery": "launch",
+                "can_lead": 1,
+                "default_model": "model-a",
+                "allowed_models_json": '["model-a"]',
+                "max_concurrency": 2,
+            }
+        ],
+    )
 
 
 class TestP1_1RepoWorkspaceOverlapAndSymlinkDefaultRoot(unittest.TestCase):

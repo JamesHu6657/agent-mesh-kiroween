@@ -27,17 +27,9 @@ from mesh.core.proc import get_proc_stat
 from mesh.daemon import merge, supervisor, terminate
 from mesh.platform import proc as plat_proc
 from tests.gitfixture import GitFixture
+from tests.helpers import wait_until as _wait_until
 
 MESH_PROC_LOCK = "shared"
-
-
-def _wait_until(pred, timeout: float = 10.0, step: float = 0.02) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return bool(pred())
 
 
 def _kill_proc(pid: int, starttime: int) -> None:
@@ -47,13 +39,21 @@ def _kill_proc(pid: int, starttime: int) -> None:
         pass
 
 
-class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
-    """P1-6: leftovers finalization collects deliverable.git and defers while git runs."""
+class _LeftoversGitTestBase(unittest.TestCase):
+    _repo_name: str = "P16"
+    _project_id: str = "prj_p16"
+    _task_id: str = "tsk_p16"
+    _run_prefix: str = "run_p16_"
+    _proj_title: str = "P16"
+    _task_title: str = "T16"
+    _work_file: str = "feature.txt"
+    _work_content: str = "implemented by task\n"
+    _work_msg: str = "task work"
 
     def setUp(self) -> None:
         self.fixture = GitFixture()
         self.addCleanup(self.fixture.cleanup)
-        self.repo = self.fixture.make_k0("P16")
+        self.repo = self.fixture.make_k0(self._repo_name)
         self.base = self.fixture.head(self.repo, "main")
 
         self.home = self.fixture.path("home")
@@ -62,9 +62,9 @@ class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
         self.conn = init_db(os.path.join(self.home, "mesh.db"))
         self.addCleanup(self.conn.close)
 
-        self.project_id = "prj_p16"
-        self.task_id = "tsk_p16"
-        self.run_id = f"run_p16_{os.getpid()}"
+        self.project_id = self._project_id
+        self.task_id = self._task_id
+        self.run_id = f"{self._run_prefix}{os.getpid()}"
         self.branch = f"mesh/{self.project_id}/{self.task_id}"
         self.ws_root = os.path.join(self.home, "workspaces")
         repos.setup_integration(self.repo, self.project_id, self.base, self.ws_root)
@@ -73,12 +73,13 @@ class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
         self.ws_path = os.path.join(self.ws_root, self.project_id, "tasks", self.task_id)
         os.makedirs(os.path.dirname(self.ws_path), mode=0o700, exist_ok=True)
         self.fixture.git(self.repo, "worktree", "add", "-b", self.branch, self.ws_path, self.base)
-        work_file = os.path.join(self.ws_path, "feature.txt")
+        work_file = os.path.join(self.ws_path, self._work_file)
         with open(work_file, "w", encoding="utf-8") as f:
-            f.write("implemented by task\n")
-        self.fixture.git(self.ws_path, "add", "feature.txt")
-        self.fixture.git(self.ws_path, "commit", "-q", "-m", "task work")
+            f.write(self._work_content)
+        self.fixture.git(self.ws_path, "add", self._work_file)
+        self.fixture.git(self.ws_path, "commit", "-q", "-m", self._work_msg)
         self.head_sha = self.fixture.head(self.ws_path)
+        self.first_head = self.head_sha
 
         self.run_dir = os.path.join(self.home, "runs", self.run_id)
         os.makedirs(self.run_dir, mode=0o700, exist_ok=True)
@@ -101,6 +102,8 @@ class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
         supervisor._SEEN_EVENT_PENDING.clear()
         supervisor._SEEN_EVENT_DONE.clear()
         supervisor._CLOSE_REFUSED_LOGGED.clear()
+        supervisor._SPAWN_ABORTS.clear()
+        supervisor._WRAPPERS.clear()
 
     def _seed_running_code_task(self, *, kind: str = "code", exit_code: int | None = 0) -> tuple[int, int]:
         wp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
@@ -128,15 +131,15 @@ class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
             self.conn.execute(
                 "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, base_commit, "
                 "integration_branch, created_by, created_via, created_at, updated_at) "
-                "VALUES (?, 'P16', 'g', 'active', ?, 'main', ?, ?, 'usr_1', 'direct', ?, ?);",
-                (self.project_id, self.repo, self.base, self.integ_branch, now, now),
+                "VALUES (?, ?, 'g', 'active', ?, 'main', ?, ?, 'usr_1', 'direct', ?, ?);",
+                (self.project_id, self._proj_title, self.repo, self.base, self.integ_branch, now, now),
             )
             self.conn.execute(
                 "INSERT INTO tasks (id, project_id, title, spec, kind, status, assignee_agent_id, profile, "
                 "workspace_path, branch, base_commit, timeout_s, max_attempts, attempt, created_by, "
                 "created_at, updated_at) "
-                "VALUES (?, ?, 'T16', 'spec', ?, 'running', 'agt_1', 'edit', ?, ?, ?, 600, 1, 1, 'usr_1', ?, ?);",
-                (self.task_id, self.project_id, kind, self.ws_path, self.branch, self.base, now, now),
+                "VALUES (?, ?, ?, 'spec', ?, 'running', 'agt_1', 'edit', ?, ?, ?, 600, 1, 1, 'usr_1', ?, ?);",
+                (self.task_id, self.project_id, self._task_title, kind, self.ws_path, self.branch, self.base, now, now),
             )
             self.conn.execute(
                 "INSERT INTO runs (id, kind, task_id, project_id, agent_id, attempt, fence, adapter, status, "
@@ -163,6 +166,10 @@ class TestP1_6LeftoversFinalizationGit(unittest.TestCase):
             with open(os.path.join(self.run_dir, "exit.json"), "w", encoding="utf-8") as f:
                 json.dump({"exit_code": exit_code, "signal": None, "ended_at": now}, f)
         return wpid, wst
+
+
+class TestP1_6LeftoversFinalizationGit(_LeftoversGitTestBase):
+    """P1-6: leftovers finalization collects deliverable.git and defers while git runs."""
 
     def test_p1_6_hold_close_leftovers_collects_deliverable_git_for_merge(self) -> None:
         wpid, wst = self._seed_running_code_task(kind="code", exit_code=0)

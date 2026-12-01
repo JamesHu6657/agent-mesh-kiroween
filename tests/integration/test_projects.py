@@ -11,50 +11,12 @@ import unittest
 from typing import Any, Dict
 
 import mesh.constants as c
-from mesh.platform import perms as plat_perms
 from tests.helpers import MeshHarness, serial
 
 
-def create_agent(harness: MeshHarness, name: str, adapter: str = "none", delivery: str = "inbox",
-                 can_lead: bool = False, capabilities: list = None,
-                 allowed_models: list = None, default_model: str = None,
-                 max_concurrency: int = 1) -> str:
+def create_agent(harness: MeshHarness, *args: Any, **kwargs: Any) -> str:
     """Helper to register an agent and return its issued token."""
-    args = [
-        "agent", "create",
-        "--name", name,
-        "--adapter", adapter,
-        "--delivery", delivery,
-        "--max-concurrency", str(max_concurrency),
-    ]
-    if can_lead:
-        args.append("--can-lead")
-    if capabilities:
-        for cap in capabilities:
-            args.extend(["--capability", cap])
-    if allowed_models:
-        for m in allowed_models:
-            args.extend(["--allowed-model", m])
-    if default_model:
-        args.extend(["--default-model", default_model])
-
-    rc, resp = harness.cli(*args, user=True)
-    assert rc == 0, f"agent create {name} failed: {resp}"
-
-    # Issue token
-    rc_tok, tok_resp = harness.cli("agent", "token", "issue", name, user=True)
-    assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
-    token = tok_resp["data"]["token"]
-
-    # Save to 0600 token file outside workspaces
-    tok_dir = os.path.join(harness.home, "tokens")
-    os.makedirs(tok_dir, mode=0o700, exist_ok=True)
-    tok_path = os.path.join(tok_dir, f"{name}.tok")
-    with open(tok_path, "w", encoding="utf-8") as f:
-        f.write(token)
-    plat_perms.set_private_file_acl(tok_path)
-
-    return token
+    return harness.create_agent(*args, default_launch_models=None, token_file_ext=".tok", **kwargs)
 
 
 class TestProjectsIntegration(unittest.TestCase):

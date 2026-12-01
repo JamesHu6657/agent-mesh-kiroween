@@ -26,25 +26,25 @@ decisions and read-only coordination mapping establish scope and actual coders.
 Later review-round corrections below supersede contradictory early statements.
 N1 is **not changed in M2**; N23 supersession belongs to the M3 report.
 
-| Notes (includes appended review rounds unless separate) | Actual coder | Scope |
+| Notes (per-run notes r1–r11 archived in git history) | Actual coder | Scope |
 |---|---|---|
-| [r1](impl-notes-m2-r1.md), r1b/c | vibe DeepSeek-v4.1-flash | K0 fixture, I9, git env isolation |
-| [r2](impl-notes-m2-r2.md) | vibe DeepSeek-v4.1-flash | Actions parser and lead prompt |
+| r1, r1b/c | vibe DeepSeek-v4.1-flash | K0 fixture, I9, git env isolation |
+| r2 | vibe DeepSeek-v4.1-flash | Actions parser and lead prompt |
 | [r2b](impl-notes-m2-r2b.md) | vibe DeepSeek-v4.1-flash | Prompt trimming/parser fixes |
 | [r2c](impl-notes-m2-r2c.md) | vibe DeepSeek-v4.1-flash | Copying, drop order, batching |
 | [r2d](impl-notes-m2-r2d.md) | vibe DeepSeek-v4.1-flash | Multibyte fixed-section caps |
 | [r2e](impl-notes-m2-r2e.md) | vibe DeepSeek-v4.1-flash | Immutable authority, byte room |
 | [r2f](impl-notes-m2-r2f.md) | vibe DeepSeek-v4.1-flash | Bounded recutting, omitted counts |
-| [r3](impl-notes-m2-r3.md), r3b | Quest coder | Repo intake, Q3 order, B11 |
-| [r4](impl-notes-m2-r4.md), r4b | Quest coder | Code worktrees and submit metadata |
-| [r5](impl-notes-m2-r5.md), r5b | Quest coder | Merge pipeline and failure atomicity |
-| [r6](impl-notes-m2-r6.md) | Quest coder | Merge test step and termination |
-| [r7](impl-notes-m2-r7.md), r7b | Quest coder | Recovery, P5, kill failures, A1 speed pass |
+| r3, r3b | Quest coder | Repo intake, Q3 order, B11 |
+| r4, r4b | Quest coder | Code worktrees and submit metadata |
+| r5, r5b | Quest coder | Merge pipeline and failure atomicity |
+| r6 | Quest coder | Merge test step and termination |
+| r7, r7b | Quest coder | Recovery, P5, kill failures, A1 speed pass |
 | [r7c](impl-notes-m2-r7c.md) | Droid GPT-6.1 Sol | Isolated recovery failures |
-| [r8](impl-notes-m2-r8.md), r8b | vibe DeepSeek-v4.1-flash | Deliver/prune/delete and scope |
-| [r9](impl-notes-m2-r9.md), r9b/c/d | vibe; Droid claude-sonnet-5-5 (r9c); Droid GPT-6.1 Sol (r9d) | Lead turns, backoff, run-token scope |
-| [r10](impl-notes-m2-r10.md), r10b | Droid claude-opus-5-5 | Actions, approvals, supersede, async merge |
-| [r11](impl-notes-m2-r11.md), r11b/c | Droid GPT-6.1 Sol | Resume, durable queue, failure isolation and r11c recovery hardening |
+| r8, r8b | vibe DeepSeek-v4.1-flash | Deliver/prune/delete and scope |
+| r9, r9b/c/d | vibe; Droid claude-sonnet-5-5 (r9c); Droid GPT-6.1 Sol (r9d) | Lead turns, backoff, run-token scope |
+| r10, r10b | Droid claude-opus-5-5 | Actions, approvals, supersede, async merge |
+| r11, r11b/c | Droid GPT-6.1 Sol | Resume, durable queue, failure isolation and r11c recovery hardening |
 | [r12](impl-notes-m2-r12.md), r12b/r12c/r12d | Droid | Usage, reconciliation, gate report; r12b runtime/docs `5e715c3`, `e1b6d36`; r12c tests/docs `d2be66a`, `1b52d17`; r12d docs-only gate reconciliation (`coordination log` (not in public snapshot), [run notes](impl-notes-m2-r12.md)) |
 
 ## Post-r12 evidence and reviews

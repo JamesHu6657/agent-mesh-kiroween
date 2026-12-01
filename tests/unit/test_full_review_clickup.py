@@ -21,19 +21,12 @@ from mesh.daemon.handlers.audit import handle_audit_verify
 from mesh.daemon.handlers.base import HandlerContext
 from mesh.daemon.handlers.project import handle_project_deliver
 from mesh.errors import MeshError
+from tests.helpers import make_test_ctx
 
 
 def _make_ctx(conn, home: str, cmd: str, args: dict, k_user: bytes = b"k" * 32) -> HandlerContext:
-    return HandlerContext(
-        conn=conn,
-        principal={"id": "user", "kind": "user"},
-        actor_kind="user",
-        via="direct",
-        request_id="req_test",
-        home=home,
-        cmd=cmd,
-        args=args,
-        k_user=k_user,
+    return make_test_ctx(
+        conn, home, cmd, args, principal={"id": "user", "kind": "user"}, k_user=k_user, testing_mode=False
     )
 
 
