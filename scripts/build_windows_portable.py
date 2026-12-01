@@ -101,7 +101,7 @@ def mesh_version() -> str:
         for line in f:
             if line.startswith("__version__"):
                 exec(line, ns)
-    return str(ns["__version__"])
+    return str(ns.get("__version__", "1.0.0.dev0"))
 
 
 def find_cc() -> Optional[List[str]]:
