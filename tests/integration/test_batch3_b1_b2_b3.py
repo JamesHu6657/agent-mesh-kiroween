@@ -81,24 +81,19 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
         default_profile: str = "edit",
         allowed_models: list[str] | None = None,
     ) -> str:
-        res = self._rpc_user(
-            "agent.create",
-            {
-                "name": name,
-                "adapter": adapter,
-                "delivery": delivery,
-                "can_lead": can_lead,
-                "max_concurrency": 2,
-                "default_profile": default_profile,
-                "max_unapproved_profile": "dev",
-                "capabilities": capabilities if capabilities is not None else ["intake"],
-                "allowed_models": allowed_models if allowed_models is not None else (["fake-model"] if delivery == "launch" else []),
-            },
+        return self.harness.create_agent(
+            name,
+            adapter=adapter,
+            delivery=delivery,
+            can_lead=can_lead,
+            capabilities=capabilities if capabilities is not None else ["intake"],
+            allowed_models=allowed_models,
+            default_profile=default_profile,
+            max_unapproved_profile="dev",
+            max_concurrency=2,
+            use_setup_cli=True,
+            default_launch_models=(["fake-model"], None),
         )
-        self.assertTrue(res.get("ok"), f"agent.create {name} failed: {res}")
-        tok = self._rpc_user("agent.token.issue", {"name": name, "ttl": "1h"})
-        self.assertTrue(tok.get("ok"), f"token issue failed: {tok}")
-        return tok["data"]["token"]
 
     def _verify_audit(self) -> None:
         res = self._rpc_user("audit.verify")

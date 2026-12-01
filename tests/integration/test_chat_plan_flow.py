@@ -68,22 +68,19 @@ class TestChatPlanAndCardApprovals(unittest.TestCase):
         max_unapproved_profile: str = "dev",
         allowed_models: list = None,
     ) -> str:
-        args = {
-            "name": name,
-            "adapter": adapter,
-            "delivery": delivery,
-            "can_lead": can_lead,
-            "max_concurrency": 2,
-            "default_profile": default_profile,
-            "max_unapproved_profile": max_unapproved_profile,
-            "capabilities": capabilities if capabilities is not None else ["intake"],
-            "allowed_models": allowed_models if allowed_models is not None else (["fake-model"] if delivery == "launch" else []),
-        }
-        resp = self._rpc_user("agent.create", args)
-        self.assertTrue(resp.get("ok"), f"agent.create {name} failed: {resp}")
-        tok_resp = self._rpc_user("agent.token.issue", {"name": name, "ttl": "1h"})
-        self.assertTrue(tok_resp.get("ok"), f"agent.token.issue {name} failed: {tok_resp}")
-        return tok_resp["data"]["token"]
+        return self.harness.create_agent(
+            name,
+            adapter=adapter,
+            delivery=delivery,
+            can_lead=can_lead,
+            capabilities=capabilities if capabilities is not None else ["intake"],
+            allowed_models=allowed_models,
+            default_profile=default_profile,
+            max_unapproved_profile=max_unapproved_profile,
+            max_concurrency=2,
+            use_setup_cli=True,
+            default_launch_models=(["fake-model"], None),
+        )
 
     def _verify_audit(self) -> dict:
         res = self._rpc_user("audit.verify")

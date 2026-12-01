@@ -22,47 +22,10 @@ from tests.helpers import MeshHarness, assert_private_mode
 from tests.stubs import create_test_stubs
 
 
-def create_agent(
-    harness: MeshHarness,
-    name: str,
-    adapter: str = "none",
-    delivery: str = "inbox",
-    can_lead: bool = False,
-    capabilities: Optional[List[str]] = None,
-    allowed_models: Optional[List[str]] = None,
-    default_model: Optional[str] = None,
-    max_concurrency: int = 1,
-) -> str:
-    if delivery == "launch":
-        if allowed_models is None:
-            allowed_models = ["fake-model"]
-        if default_model is None:
-            default_model = "fake-model"
-
-    args = [
-        "agent", "create",
-        "--name", name,
-        "--adapter", adapter,
-        "--delivery", delivery,
-        "--max-concurrency", str(max_concurrency),
-    ]
-    if can_lead:
-        args.append("--can-lead")
-    if capabilities:
-        for cap in capabilities:
-            args.extend(["--capability", cap])
-    if allowed_models:
-        for m in allowed_models:
-            args.extend(["--allowed-model", m])
-    if default_model:
-        args.extend(["--default-model", default_model])
-
-    rc, resp = harness.setup_cli(*args, user=True)
-    assert rc == 0, f"agent create {name} failed: {resp}"
-
-    rc_tok, tok_resp = harness.setup_cli("agent", "token", "issue", name, user=True)
-    assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
-    return tok_resp["data"]["token"]
+def create_agent(harness: MeshHarness, *args, **kwargs) -> str:
+    return harness.create_agent(
+        *args, use_setup_cli=True, default_launch_models=(["fake-model"], "fake-model"), **kwargs
+    )
 
 
 class TestExecutionLaunch(unittest.TestCase):

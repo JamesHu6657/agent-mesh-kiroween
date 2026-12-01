@@ -14,75 +14,13 @@ import unittest
 from typing import Any, Dict, List, Optional
 
 import mesh.constants as c
-from mesh.platform import perms as plat_perms
 from tests.helpers import MeshHarness, serial
 from tests.stubs import create_test_stubs
 
 
-def create_agent(
-    harness: MeshHarness,
-    name: str,
-    adapter: str = "none",
-    delivery: str = "inbox",
-    can_lead: bool = False,
-    capabilities: Optional[List[str]] = None,
-    allowed_models: Optional[List[str]] = None,
-    default_model: Optional[str] = None,
-    allowed_efforts: Optional[List[str]] = None,
-    default_effort: Optional[str] = None,
-    default_profile: Optional[str] = None,
-    max_unapproved_profile: Optional[str] = None,
-    max_concurrency: int = 1,
-) -> str:
+def create_agent(harness: MeshHarness, *args: Any, **kwargs: Any) -> str:
     """Helper to register an agent and return its issued token."""
-    if delivery == "launch":
-        if allowed_models is None:
-            allowed_models = ["m-a", "m-b"]
-        if default_model is None:
-            default_model = "m-a"
-
-    args = [
-        "agent", "create",
-        "--name", name,
-        "--adapter", adapter,
-        "--delivery", delivery,
-        "--max-concurrency", str(max_concurrency),
-    ]
-    if can_lead:
-        args.append("--can-lead")
-    if capabilities:
-        for cap in capabilities:
-            args.extend(["--capability", cap])
-    if allowed_models:
-        for m in allowed_models:
-            args.extend(["--allowed-model", m])
-    if default_model:
-        args.extend(["--default-model", default_model])
-    if allowed_efforts:
-        for ef in allowed_efforts:
-            args.extend(["--allowed-effort", ef])
-    if default_effort:
-        args.extend(["--default-effort", default_effort])
-    if default_profile:
-        args.extend(["--default-profile", default_profile])
-    if max_unapproved_profile:
-        args.extend(["--max-unapproved-profile", max_unapproved_profile])
-
-    rc, resp = harness.cli(*args, user=True)
-    assert rc == 0, f"agent create {name} failed: {resp}"
-
-    rc_tok, tok_resp = harness.cli("agent", "token", "issue", name, user=True)
-    assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
-    token = tok_resp["data"]["token"]
-
-    tok_dir = os.path.join(harness.home, "tokens")
-    os.makedirs(tok_dir, mode=0o700, exist_ok=True)
-    tok_path = os.path.join(tok_dir, f"{name}.tok")
-    with open(tok_path, "w", encoding="utf-8") as f:
-        f.write(token)
-    plat_perms.set_private_file_acl(tok_path)
-
-    return token
+    return harness.create_agent(*args, token_file_ext=".tok", **kwargs)
 
 
 class TestTasksIntegration(unittest.TestCase):

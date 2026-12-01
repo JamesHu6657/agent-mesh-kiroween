@@ -630,6 +630,74 @@ class MeshHarness:
         """Run mesh init."""
         return self.cli("init", user=True)
 
+    def create_agent(
+        self,
+        name: str,
+        adapter: str = "none",
+        delivery: str = "inbox",
+        can_lead: bool = False,
+        capabilities: Optional[List[str]] = None,
+        allowed_models: Optional[List[str]] = None,
+        default_model: Optional[str] = None,
+        allowed_efforts: Optional[List[str]] = None,
+        default_effort: Optional[str] = None,
+        default_profile: Optional[str] = None,
+        max_unapproved_profile: Optional[str] = None,
+        max_concurrency: int = 1,
+        *,
+        use_setup_cli: bool = False,
+        default_launch_models: Optional[Tuple[List[str], Optional[str]]] = (["m-a", "m-b"], "m-a"),
+        token_file_ext: Optional[str] = None,
+    ) -> str:
+        """Register an agent via CLI and return its issued token."""
+        if delivery == "launch" and default_launch_models is not None:
+            if allowed_models is None:
+                allowed_models = list(default_launch_models[0])
+            if default_model is None and default_launch_models[1] is not None:
+                default_model = default_launch_models[1]
+
+        args = [
+            "agent", "create",
+            "--name", name,
+            "--adapter", adapter,
+            "--delivery", delivery,
+            "--max-concurrency", str(max_concurrency),
+        ]
+        if can_lead:
+            args.append("--can-lead")
+        for cap in capabilities or ():
+            args.extend(["--capability", cap])
+        for m in allowed_models or ():
+            args.extend(["--allowed-model", m])
+        if default_model:
+            args.extend(["--default-model", default_model])
+        for ef in allowed_efforts or ():
+            args.extend(["--allowed-effort", ef])
+        if default_effort:
+            args.extend(["--default-effort", default_effort])
+        if default_profile:
+            args.extend(["--default-profile", default_profile])
+        if max_unapproved_profile:
+            args.extend(["--max-unapproved-profile", max_unapproved_profile])
+
+        run_cli = self.setup_cli if use_setup_cli else self.cli
+        rc, resp = run_cli(*args, user=True)
+        assert rc == 0, f"agent create {name} failed: {resp}"
+
+        rc_tok, tok_resp = run_cli("agent", "token", "issue", name, user=True)
+        assert rc_tok == 0, f"token issue {name} failed: {tok_resp}"
+        token = tok_resp["data"]["token"]
+
+        if token_file_ext:
+            tok_dir = os.path.join(self.home, "tokens")
+            os.makedirs(tok_dir, mode=0o700, exist_ok=True)
+            tok_path = os.path.join(tok_dir, f"{name}{token_file_ext}")
+            with open(tok_path, "w", encoding="utf-8") as f:
+                f.write(token)
+            plat_perms.set_private_file_acl(tok_path)
+
+        return token
+
     def start_daemon(self, extra_env: Optional[Dict[str, str]] = None, ready_timeout: Optional[float] = None,
                      wait_ready: bool = True) -> None:
         """Start mesh daemon in background.
