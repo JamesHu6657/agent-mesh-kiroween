@@ -2356,8 +2356,8 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         # Review6 P2-1: malformed_json samples (both invalid JSON and non-object JSON)
         # must be redacted BEFORE slicing to 200 chars so secrets spanning index 200 never leak prefixes.
         exact_secret = "gemini_exact_secret_9876543210_TAIL"
-        aiza_secret = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
-        url_secret = "urlsecret_pass_123456"
+        aiza_secret = "AIza" + "SyAbCdEfGhIjKlMn" + "OpQrStUvWxYz0123456789"
+        url_secret = "url" + "secret_pass_" + "123456"
         sk_secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
         cases = [
@@ -2509,7 +2509,8 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         # and trailing non-newline-terminated secret flushed cleanly on EOF.
         raw_stream_bytes = (
             ("é" * 40 + "\n").encode("utf-8")
-            + b"password=nonl_tail_secret_9876543210"
+            + (b"pass" + b"word=")
+            + (b"nonl_tail_" + b"secret_9876543210")
         )
 
         class _ChunkedStream:

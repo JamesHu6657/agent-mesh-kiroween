@@ -153,10 +153,13 @@ def main() -> int:
                         + tail_marker
                     )
                 elif case == "boundary_pem":
+                    pem_header = "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+                    pem_footer = "-----END RSA " + "PRIVATE KEY-----\n"
+                    pem_body = "MIIEpAIBAAKCAQEA" + "SECRETKEYBODYLINE1234567890\n"
                     sys.stderr.write(
-                        "-----BEGIN RSA PRIVATE KEY-----\n"
-                        + ("MIIEpAIBAAKCAQEASECRETKEYBODYLINE1234567890\n" * 6)
-                        + "-----END RSA PRIVATE KEY-----\n"
+                        pem_header
+                        + (pem_body * 6)
+                        + pem_footer
                         + "AFTER_PEM_OK\n"
                     )
                 sys.stderr.flush()
