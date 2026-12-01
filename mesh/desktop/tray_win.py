@@ -14,18 +14,17 @@ Invariants:
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import os
 import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
+from mesh.desktop.state import home_state_key
+
 # Win32 constants
 WM_DESTROY = 0x0002
-WM_CLOSE = 0x0010
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
-WM_COMMAND = 0x0111
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
@@ -78,14 +77,7 @@ CMD_QUIT_AND_STOP = 1006
 
 
 def tray_home_hash(home: str) -> str:
-    try:
-        real = os.path.realpath(home)
-    except OSError:
-        real = os.path.abspath(home)
-    norm = os.path.normpath(real)
-    if sys.platform == "win32":
-        norm = norm.lower()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return home_state_key(home)
 
 
 def single_instance_mutex_name(home: str) -> str:

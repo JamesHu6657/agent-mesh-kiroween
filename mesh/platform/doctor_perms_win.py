@@ -27,7 +27,6 @@ from ctypes import wintypes
 import errno
 import ntpath
 import os
-import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from mesh.platform import perms
