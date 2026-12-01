@@ -42,14 +42,7 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
             td.cleanup()
 
     def _rpc_user(self, cmd: str, args: dict | None = None) -> dict:
-        return self.client.send_request(
-            {
-                "v": 1,
-                "cmd": cmd,
-                "args": args or {},
-                "auth": {"type": "user", "passphrase": self.harness.passphrase},
-            }
-        )
+        return self.harness.rpc_user(self.client, cmd, args)
 
     def _rpc_token(
         self,
@@ -59,16 +52,14 @@ class TestBatch3B1B2B3Integration(unittest.TestCase):
         *,
         relayed: bool = False,
     ) -> dict:
-        req: dict = {
-            "v": 1,
-            "cmd": cmd,
-            "args": args or {},
-            "auth": {"type": "token", "token": token},
-        }
-        if relayed:
-            req["relayed"] = True
-            req["user_statement"] = "User asked me to do this"
-        return self.client.send_request(req)
+        return self.harness.rpc_token(
+            self.client,
+            token,
+            cmd,
+            args,
+            relayed=relayed,
+            user_statement="User asked me to do this",
+        )
 
     def _create_agent(
         self,

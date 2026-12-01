@@ -39,43 +39,14 @@ class TestBatch7G4Git(unittest.TestCase):
         self.assertEqual(rc, 0, resp)
 
     def _make_repo_project(self, name: str, test_command: str = "none") -> Tuple[str, str]:
-        repo = self.fixture.make_k0(name)
-        rc, resp = self.harness.cli(
-            "intake", "submit",
-            "--title", f"Code {name}",
-            "--goal", "g",
-            "--criterion", "c1",
-            "--repo", repo,
-            "--base-branch", "main",
-            "--test-command", test_command,
-            "--lead", "lead1",
-            token=self.tok_grok,
+        return self.harness.create_repo_project(
+            name, test_command=test_command, via="intake", goal="g", criterion="c1", token=self.tok_grok
         )
-        self.assertEqual(rc, 0, resp)
-        return repo, resp["data"]["id"]
 
     def _start_commit_submit_accept(self, prj: str, title: str, fname: str, content: str = "x\n") -> Tuple[str, str]:
-        rc, resp = self.harness.cli(
-            "task", "create", "--project", prj, "--title", title, "--spec", "Work",
-            "--assignee", "ibx", token=self.tok_lead1,
+        return self.harness.start_commit_submit_accept(
+            prj, title, fname, content=content, lead_token=self.tok_lead1, ibx_token=self.tok_ibx, spec="Work"
         )
-        self.assertEqual(rc, 0, resp)
-        tsk = resp["data"]["id"]
-        rc, st = self.harness.cli("task", "start", tsk, token=self.tok_ibx)
-        self.assertEqual(rc, 0, st)
-        ws = st["data"]["workspace"]
-        with open(os.path.join(ws, fname), "w", encoding="utf-8") as f:
-            f.write(content)
-        self.fixture.git(ws, "add", fname)
-        self.fixture.git(ws, "commit", "-m", title, identity=True)
-        rc, sub = self.harness.cli(
-            "task", "submit", tsk, "--run", st["data"]["run_id"], "--fence", str(st["data"]["fence"]),
-            "--summary", "done", token=self.tok_ibx,
-        )
-        self.assertEqual(rc, 0, sub)
-        rc, acc = self.harness.cli("task", "accept", tsk, token=self.tok_lead1)
-        self.assertEqual(rc, 0, acc)
-        return tsk, ws
 
     def _merge(self, tsk: str) -> Tuple[int, Dict[str, Any]]:
         return self.harness.cli("task", "merge", tsk, token=self.tok_lead1)

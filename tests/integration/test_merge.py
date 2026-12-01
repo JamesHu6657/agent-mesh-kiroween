@@ -45,15 +45,14 @@ class TestMerge(unittest.TestCase):
     # --- helpers -----------------------------------------------------------------
 
     def make_project(self, name: str, identity: bool = True, test_command: str = "none") -> Tuple[str, str]:
-        repo = self.fixture.make_k0(name, identity=identity)
+        repo, prj = self.harness.create_repo_project(
+            name, identity=identity, test_command=test_command, via="intake", goal="g", criterion="c1",
+            token=self.tok_grok,
+        )
         if not hasattr(self, "repo_remote_refs"):
             self.repo_remote_refs = {}
         self.repo_remote_refs[repo] = self.fixture.remote_refs(repo)
-        rc, resp = self.harness.cli("intake", "submit", "--title", f"Code {name}", "--goal", "g", "--criterion", "c1",
-                                    "--repo", repo, "--base-branch", "main", "--test-command", test_command,
-                                    "--lead", "lead1", token=self.tok_grok)
-        self.assertEqual(rc, 0, resp)
-        return repo, resp["data"]["id"]
+        return repo, prj
 
     def integ_branch(self, prj: str) -> str:
         return f"mesh/{prj}/integration"

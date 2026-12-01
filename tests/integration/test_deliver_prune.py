@@ -46,15 +46,13 @@ class TestDeliverPrune(unittest.TestCase):
     # --- helpers -----------------------------------------------------------------
 
     def make_project(self, name: str) -> Tuple[str, str]:
-        repo = self.fixture.make_k0(name)
+        repo, prj = self.harness.create_repo_project(
+            name, via="intake", goal="g", criterion="c1", token=self.tok_grok
+        )
         if not hasattr(self, "repo_remote_refs"):
             self.repo_remote_refs = {}
         self.repo_remote_refs[repo] = self.fixture.remote_refs(repo)
-        rc, resp = self.harness.cli("intake", "submit", "--title", f"Code {name}", "--goal", "g",
-                                    "--criterion", "c1", "--repo", repo, "--base-branch", "main",
-                                    "--test-command", "none", "--lead", "lead1", token=self.tok_grok)
-        self.assertEqual(rc, 0, resp)
-        return repo, resp["data"]["id"]
+        return repo, prj
 
     def integ_branch(self) -> str:
         return f"mesh/{self.prj}/integration"

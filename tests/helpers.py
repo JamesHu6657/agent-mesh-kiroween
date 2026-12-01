@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 from mesh.cli.main import main as mesh_cli_main
 from mesh.client import MeshClient
@@ -97,6 +97,26 @@ def cli_popen_argv(
         harness._with_direct_pythonpath(out_env)
         return mesh_cli_argv("--home", harness.home, *args), out_env
     return [harness.bin_mesh, "--home", harness.home, *args], out_env
+
+
+def raw_socket_call(
+    sock_path: str,
+    payload: Union[bytes, Dict[str, Any]],
+    *,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """Send a single NDJSON payload (raw bytes or JSON-serializable dict) to *sock_path*."""
+    wire = payload if isinstance(payload, (bytes, bytearray)) else (json.dumps(payload) + "\n").encode("utf-8")
+    with plat_ipc.connect_endpoint(sock_path, timeout=timeout) as s:
+        s.settimeout(timeout)
+        s.sendall(wire)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8").splitlines()[0])
 
 
 class HungIpcServer:
@@ -697,6 +717,50 @@ class MeshHarness:
             plat_perms.set_private_file_acl(tok_path)
 
         return token
+
+    def rpc_user(
+        self,
+        client: MeshClient,
+        cmd: str,
+        args: Optional[Dict[str, Any]] = None,
+        *,
+        approval: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send a user-authenticated RPC request over *client*."""
+        req: Dict[str, Any] = {
+            "v": 1,
+            "cmd": cmd,
+            "args": args or {},
+            "auth": {"type": "user", "passphrase": self.passphrase},
+        }
+        if approval:
+            req["approval"] = approval
+        return client.send_request(req)
+
+    def rpc_token(
+        self,
+        client: MeshClient,
+        token: str,
+        cmd: str,
+        args: Optional[Dict[str, Any]] = None,
+        *,
+        approval: Optional[str] = None,
+        relayed: bool = False,
+        user_statement: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send an agent-token-authenticated RPC request over *client*."""
+        req: Dict[str, Any] = {
+            "v": 1,
+            "cmd": cmd,
+            "args": args or {},
+            "auth": {"type": "token", "token": token},
+        }
+        if approval:
+            req["approval"] = approval
+        if relayed:
+            req["relayed"] = True
+            req["user_statement"] = user_statement or "User confirmed via relay"
+        return client.send_request(req)
 
     def start_daemon(self, extra_env: Optional[Dict[str, str]] = None, ready_timeout: Optional[float] = None,
                      wait_ready: bool = True) -> None:
