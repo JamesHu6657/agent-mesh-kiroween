@@ -2,17 +2,42 @@
 
 import asyncio
 import json
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import mesh.constants as c
 from mesh.core.authz import check_authz, get_agent_capabilities, lead_run_token_scope
-from mesh.core.clock import now_iso_utc, parse_duration
+from mesh.core.clock import now_iso_utc
 from mesh.core.db import transaction
 from mesh.core.redact import redact_value
-from mesh.daemon.handlers.base import HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import HandlerContext, HandlerResult, parse_wait_timeout
 from mesh.errors import MeshError
+
+
+def _format_outbox_rows(rows: List[Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    items: List[Dict[str, Any]] = []
+    pending_ids: List[str] = []
+    for r in rows:
+        payload = {}
+        try:
+            payload = json.loads(r["payload_json"])
+        except Exception:
+            pass
+        items.append({
+            "id": r["id"],
+            "seq": r["event_seq"],
+            "type": r["type"],
+            "project_id": r["project_id"],
+            "channel": r["channel"],
+            "status": r["status"],
+            "payload": redact_value(payload),
+            "created_at": r["created_at"],
+            "delivered_at": r["delivered_at"],
+            "acked_at": r["acked_at"],
+        })
+        if r["status"] == "pending":
+            pending_ids.append(r["id"])
+    return items, pending_ids
 
 
 def _lead_scope_filter(ctx: HandlerContext) -> Tuple[Optional[str], str, List[Any]]:
@@ -68,29 +93,7 @@ def handle_inbox_list(ctx: HandlerContext) -> HandlerResult:
         )
 
     rows = cur.fetchall()
-    items: List[Dict[str, Any]] = []
-    pending_ids: List[str] = []
-
-    for r in rows:
-        payload = {}
-        try:
-            payload = json.loads(r["payload_json"])
-        except Exception:
-            pass
-        items.append({
-            "id": r["id"],
-            "seq": r["event_seq"],
-            "type": r["type"],
-            "project_id": r["project_id"],
-            "channel": r["channel"],
-            "status": r["status"],
-            "payload": redact_value(payload),
-            "created_at": r["created_at"],
-            "delivered_at": r["delivered_at"],
-            "acked_at": r["acked_at"],
-        })
-        if r["status"] == "pending":
-            pending_ids.append(r["id"])
+    items, pending_ids = _format_outbox_rows(rows)
 
     # Update pending messages to delivered (not for --peek: watchers must not change
     # what the worker itself sees).
@@ -291,30 +294,7 @@ async def handle_inbox_wait(server: Any, ctx: HandlerContext, reader: Any = None
 
     principal_id = ctx.principal["id"]
 
-    timeout_val = ctx.args.get("timeout")
-    if not timeout_val:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--timeout is required for inbox wait",
-            details={"param": "timeout"},
-        )
-    try:
-        timeout_s = parse_duration(timeout_val)
-    except ValueError:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message=f"Invalid duration format: '{timeout_val}'",
-            details={"param": "timeout"},
-        )
-    if timeout_s <= 0:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Timeout must be greater than zero",
-            details={"param": "timeout"},
-        )
+    timeout_s = parse_wait_timeout(ctx, required=True, label="inbox wait")
 
     max_count = ctx.args.get("max", 1)
     try:
@@ -359,29 +339,8 @@ async def handle_inbox_wait(server: Any, ctx: HandlerContext, reader: Any = None
                 if reader is not None and reader.at_eof():
                     return HandlerResult(data={"items": []})
 
-                items: List[Dict[str, Any]] = []
-                pending_ids: List[str] = []
                 now = now_iso_utc()
-                for r in rows:
-                    payload = {}
-                    try:
-                        payload = json.loads(r["payload_json"])
-                    except Exception:
-                        pass
-                    items.append({
-                        "id": r["id"],
-                        "seq": r["event_seq"],
-                        "type": r["type"],
-                        "project_id": r["project_id"],
-                        "channel": r["channel"],
-                        "status": r["status"],
-                        "payload": redact_value(payload),
-                        "created_at": r["created_at"],
-                        "delivered_at": r["delivered_at"],
-                        "acked_at": r["acked_at"],
-                    })
-                    if r["status"] == "pending":
-                        pending_ids.append(r["id"])
+                items, pending_ids = _format_outbox_rows(rows)
 
                 if pending_ids:
                     placeholders = ",".join("?" for _ in pending_ids)

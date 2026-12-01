@@ -4,29 +4,13 @@ from typing import Any, List
 
 import mesh.constants as c
 from mesh.core.grants import STANDING_GRANT_CATEGORIES, format_grant, revoke_standing_grant
-from mesh.daemon.handlers.base import HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import HandlerContext, HandlerResult, require_direct_user
 from mesh.errors import MeshError
-
-
-def _require_direct_user(ctx: HandlerContext, cmd: str, *, require_key: bool = False) -> None:
-    if ctx.actor_kind != "user" or ctx.via != "direct":
-        raise MeshError(
-            code=c.CAPABILITY_MISSING,
-            exit_code=c.EXIT_FORBIDDEN,
-            message=f"Command '{cmd}' requires direct user authentication",
-            details={"cmd": cmd, "required": "user_direct", "actor_kind": ctx.actor_kind, "via": ctx.via},
-        )
-    if require_key and not ctx.k_user:
-        raise MeshError(
-            code=c.PASSPHRASE_REQUIRED,
-            exit_code=c.EXIT_UNAUTHENTICATED,
-            message=f"Command '{cmd}' requires direct user passphrase",
-        )
 
 
 def handle_grant_list(ctx: HandlerContext) -> HandlerResult:
     """List standing grants for the settings UI (direct user only)."""
-    _require_direct_user(ctx, "grant.list", require_key=False)
+    require_direct_user(ctx, "grant.list", require_key=False, include_actor=True)
 
     project_id = ctx.args.get("project_id") or ctx.args.get("project")
     if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
@@ -75,7 +59,7 @@ def handle_grant_list(ctx: HandlerContext) -> HandlerResult:
 
 def handle_grant_revoke(ctx: HandlerContext) -> HandlerResult:
     """Revoke a standing grant (direct user only, audited with signed user_mac)."""
-    _require_direct_user(ctx, "grant.revoke", require_key=True)
+    require_direct_user(ctx, "grant.revoke", require_key=True, include_actor=True)
 
     grant_id = ctx.args.get("grant_id") or ctx.args.get("id")
     if not isinstance(grant_id, str) or not grant_id.strip():

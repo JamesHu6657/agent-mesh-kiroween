@@ -1,9 +1,7 @@
 """Handlers for agent resource commands: create, update, list, show, disable, enable, token."""
 
 import json
-import os
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import mesh.constants as c
 from mesh.errors import MeshError
@@ -12,7 +10,6 @@ from mesh.core.clock import now_iso_utc, parse_duration
 from mesh.core.events import insert_event
 from mesh.core.ids import new_id
 from mesh.core.policy import (
-    AGY_EFFORT_SUFFIXES,
     check_adapter_effort_values,
     check_agy_model_effort_conflict,
     parse_positive_int,
@@ -21,7 +18,6 @@ from mesh.core.settings import get_agent_ack_timeout_s, set_agent_ack_timeout_s,
 from mesh.adapters.registry import get_adapter
 from mesh.adapters.base import (
     AdapterNotInstalled,
-    EffortNotAllowed,
     EffortUnsupported,
     validate_adapter_options,
     validate_cli_token,
@@ -31,7 +27,6 @@ from mesh.daemon.handlers.base import HandlerContext, HandlerResult
 
 VALID_PROFILES = {"readonly", "edit", "dev", "elevated", "unrestricted"}
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "ultracode"}
-EFFORT_SUFFIXES = AGY_EFFORT_SUFFIXES
 VALID_CAPABILITIES = {"intake", "relay"}
 
 
@@ -191,6 +186,134 @@ def _require_str_ident(val: Any, param: str, label: str) -> str:
     return val
 
 
+def _parse_allowed_models(raw: Any) -> List[str]:
+    models = [raw] if isinstance(raw, str) else raw
+    if not isinstance(models, list):
+        raise MeshError(
+            code=c.INVALID_ARGUMENT,
+            exit_code=c.EXIT_USAGE,
+            message="Agent 'allowed_models' must be a list of strings",
+            details={"param": "allowed_models"},
+        )
+    for m in models:
+        _validate_model_name(m)
+    return list(dict.fromkeys(models))  # deduplicate preserving order
+
+
+def _validate_agent_models(
+    delivery: str,
+    adapter_name: str,
+    allowed_models: List[str],
+    default_model: Optional[str],
+    *,
+    is_create: bool,
+) -> Tuple[List[str], Optional[str]]:
+    if delivery == "launch":
+        if not allowed_models:
+            raise MeshError(
+                code=c.INVALID_ARGUMENT,
+                exit_code=c.EXIT_USAGE,
+                message=(
+                    "Launch-mode agent requires a non-empty allowed_models list"
+                    if is_create
+                    else "Launch-mode agent requires non-empty allowed_models"
+                ),
+                details={"param": "allowed_models"},
+            )
+        if is_create and default_model is None:
+            default_model = allowed_models[0]
+        elif default_model not in allowed_models:
+            msg = (
+                f"Default model '{default_model}' is not in allowed models list {allowed_models}"
+                if is_create
+                else f"Default model '{default_model}' is not in allowed models list"
+            )
+            raise MeshError(
+                code=c.DEFAULT_MODEL_NOT_ALLOWED,
+                exit_code=c.EXIT_USAGE,
+                message=msg,
+                details={"default_model": default_model, "allowed": allowed_models},
+            )
+    else:
+        if adapter_name == "none":
+            allowed_models = []
+            default_model = None
+        else:
+            if is_create:
+                if default_model == "":
+                    default_model = None
+                if default_model is not None:
+                    _validate_model_name(default_model)
+            if default_model and default_model not in allowed_models:
+                raise MeshError(
+                    code=c.DEFAULT_MODEL_NOT_ALLOWED,
+                    exit_code=c.EXIT_USAGE,
+                    message=f"Default model '{default_model}' is not in allowed models list",
+                    details={"default_model": default_model, "allowed": allowed_models},
+                )
+    return allowed_models, default_model
+
+
+def _parse_allowed_efforts(raw: Any) -> List[str]:
+    efforts = [raw] if isinstance(raw, str) else raw
+    if not isinstance(efforts, list):
+        raise MeshError(
+            code=c.INVALID_ARGUMENT,
+            exit_code=c.EXIT_USAGE,
+            message="Agent 'allowed_efforts' must be a list of strings",
+            details={"param": "allowed_efforts"},
+        )
+    for eff in efforts:
+        validate_cli_token(eff, "allowed_efforts", max_len=64)
+    return list(dict.fromkeys(efforts))
+
+
+def _validate_agent_efforts(
+    adapter: Any,
+    adapter_name: str,
+    allowed_efforts: List[str],
+    default_effort: Optional[str],
+    default_model: Optional[str],
+    *,
+    default_err_suffix: str = "",
+) -> None:
+    # Check effort vs profile separation (G24)
+    for eff in allowed_efforts:
+        if eff in VALID_PROFILES:
+            raise MeshError(
+                code=c.EFFORT_NOT_ALLOWED,
+                exit_code=c.EXIT_USAGE,
+                message=f"Permission profile '{eff}' cannot be used as an effort level",
+                details={"param": "allowed_efforts", "value": eff},
+            )
+    if default_effort and default_effort in VALID_PROFILES:
+        raise MeshError(
+            code=c.EFFORT_NOT_ALLOWED,
+            exit_code=c.EXIT_USAGE,
+            message=f"Permission profile '{default_effort}' cannot be used as an effort level",
+            details={"param": "default_effort", "value": default_effort},
+        )
+
+    # Check adapter effort support (e.g. vibe / none have none)
+    effort_cap = adapter.capabilities.get("reasoning_effort")
+    if effort_cap and effort_cap.supported == "no":
+        if default_effort or allowed_efforts:
+            raise EffortUnsupported(adapter_name)
+    check_adapter_effort_values(adapter, allowed_efforts, "allowed_efforts")
+    check_adapter_effort_values(adapter, [default_effort] if default_effort else [], "default_effort")
+
+    if default_effort and default_effort not in allowed_efforts:
+        raise MeshError(
+            code=c.EFFORT_NOT_ALLOWED,
+            exit_code=c.EXIT_USAGE,
+            message=f"Default effort '{default_effort}' is not in allowed efforts list{default_err_suffix}",
+            details={"default_effort": default_effort, "allowed": allowed_efforts},
+        )
+
+    # AGY model effort encoding rule (D17, §14.4)
+    check_agy_model_effort_conflict(adapter_name, default_model, default_effort)
+
+
 def handle_agent_create(ctx: HandlerContext) -> HandlerResult:
     """Register a new agent definition. Direct user only."""
     _check_direct_user_only(ctx, "agent.create")
@@ -306,23 +429,12 @@ def handle_agent_create(ctx: HandlerContext) -> HandlerResult:
 
     # Allowed models & Default model
     if "allowed_models" in ctx.args and ctx.args["allowed_models"] is not None:
-        allowed_models = ctx.args["allowed_models"]
+        raw_models = ctx.args["allowed_models"]
     elif "allowed_model" in ctx.args and ctx.args["allowed_model"] is not None:
-        allowed_models = ctx.args["allowed_model"]
+        raw_models = ctx.args["allowed_model"]
     else:
-        allowed_models = []
-    if isinstance(allowed_models, str):
-        allowed_models = [allowed_models]
-    if not isinstance(allowed_models, list):
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Agent 'allowed_models' must be a list of strings",
-            details={"param": "allowed_models"},
-        )
-    for m in allowed_models:
-        _validate_model_name(m)
-    allowed_models = list(dict.fromkeys(allowed_models))  # deduplicate preserving order
+        raw_models = []
+    allowed_models = _parse_allowed_models(raw_models)
 
     default_model = ctx.args.get("default_model")
     if default_model is not None and not isinstance(default_model, str):
@@ -332,102 +444,24 @@ def handle_agent_create(ctx: HandlerContext) -> HandlerResult:
             message="Agent 'default_model' must be a string",
             details={"param": "default_model"},
         )
-
-    if delivery == "launch":
-        if not allowed_models:
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message="Launch-mode agent requires a non-empty allowed_models list",
-                details={"param": "allowed_models"},
-            )
-        if default_model is None:
-            default_model = allowed_models[0]
-        elif default_model not in allowed_models:
-            raise MeshError(
-                code=c.DEFAULT_MODEL_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Default model '{default_model}' is not in allowed models list {allowed_models}",
-                details={"default_model": default_model, "allowed": allowed_models},
-            )
-    else:
-        # delivery == "inbox"
-        if adapter_name == "none":
-            allowed_models = []
-            default_model = None
-        else:
-            if default_model == "":
-                default_model = None
-            if default_model is not None:
-                _validate_model_name(default_model)
-            if default_model and default_model not in allowed_models:
-                raise MeshError(
-                    code=c.DEFAULT_MODEL_NOT_ALLOWED,
-                    exit_code=c.EXIT_USAGE,
-                    message=f"Default model '{default_model}' is not in allowed models list",
-                    details={"default_model": default_model, "allowed": allowed_models},
-                )
+    allowed_models, default_model = _validate_agent_models(
+        delivery, adapter_name, allowed_models, default_model, is_create=True
+    )
 
     # Allowed efforts & Default effort
     if "allowed_efforts" in ctx.args and ctx.args["allowed_efforts"] is not None:
-        allowed_efforts = ctx.args["allowed_efforts"]
+        raw_efforts = ctx.args["allowed_efforts"]
     elif "allowed_effort" in ctx.args and ctx.args["allowed_effort"] is not None:
-        allowed_efforts = ctx.args["allowed_effort"]
+        raw_efforts = ctx.args["allowed_effort"]
     else:
-        allowed_efforts = []
-    if isinstance(allowed_efforts, str):
-        allowed_efforts = [allowed_efforts]
-    if not isinstance(allowed_efforts, list):
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Agent 'allowed_efforts' must be a list of strings",
-            details={"param": "allowed_efforts"},
-        )
-    for eff in allowed_efforts:
-        validate_cli_token(eff, "allowed_efforts", max_len=64)
-    allowed_efforts = list(dict.fromkeys(allowed_efforts))
+        raw_efforts = []
+    allowed_efforts = _parse_allowed_efforts(raw_efforts)
 
     default_effort = ctx.args.get("default_effort")
     if default_effort is not None:
         validate_cli_token(default_effort, "default_effort", max_len=64)
 
-    # Check effort vs profile separation (G24)
-    for eff in allowed_efforts:
-        if eff in VALID_PROFILES:
-            raise MeshError(
-                code=c.EFFORT_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Permission profile '{eff}' cannot be used as an effort level",
-                details={"param": "allowed_efforts", "value": eff},
-            )
-    if default_effort:
-        if default_effort in VALID_PROFILES:
-            raise MeshError(
-                code=c.EFFORT_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Permission profile '{default_effort}' cannot be used as an effort level",
-                details={"param": "default_effort", "value": default_effort},
-            )
-
-    # Check adapter effort support (e.g. vibe has none)
-    effort_cap = adapter.capabilities.get("reasoning_effort")
-    if effort_cap and effort_cap.supported == "no":
-        if default_effort or allowed_efforts:
-            raise EffortUnsupported(adapter_name)
-    check_adapter_effort_values(adapter, allowed_efforts, "allowed_efforts")
-    check_adapter_effort_values(adapter, [default_effort] if default_effort else [], "default_effort")
-
-    if default_effort and default_effort not in allowed_efforts:
-        raise MeshError(
-            code=c.EFFORT_NOT_ALLOWED,
-            exit_code=c.EXIT_USAGE,
-            message=f"Default effort '{default_effort}' is not in allowed efforts list",
-            details={"default_effort": default_effort, "allowed": allowed_efforts},
-        )
-
-    # AGY model effort encoding rule (D17, §14.4)
-    check_agy_model_effort_conflict(adapter_name, default_model, default_effort)
+    _validate_agent_efforts(adapter, adapter_name, allowed_efforts, default_effort, default_model)
 
     # Permission profiles: when omitted, pick the adapter's first supported safe profile
     # (never elevated/unrestricted; falls back to "edit" when none is safe, e.g. devin).
@@ -655,19 +689,7 @@ def handle_agent_update(ctx: HandlerContext) -> HandlerResult:
     # Allowed models & Default model
     allowed_models = json.loads(row["allowed_models_json"])
     if "allowed_models" in ctx.args and ctx.args["allowed_models"] is not None:
-        allowed_models = ctx.args["allowed_models"]
-        if isinstance(allowed_models, str):
-            allowed_models = [allowed_models]
-        if not isinstance(allowed_models, list):
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message="Agent 'allowed_models' must be a list of strings",
-                details={"param": "allowed_models"},
-            )
-        for m in allowed_models:
-            _validate_model_name(m)
-        allowed_models = list(dict.fromkeys(allowed_models))
+        allowed_models = _parse_allowed_models(ctx.args["allowed_models"])
 
     default_model = row["default_model"]
     if "default_model" in ctx.args:
@@ -683,49 +705,14 @@ def handle_agent_update(ctx: HandlerContext) -> HandlerResult:
         if default_model is not None and row["adapter"] != "none":
             _validate_model_name(default_model)
 
-    if row["delivery"] == "launch":
-        if not allowed_models:
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message="Launch-mode agent requires non-empty allowed_models",
-                details={"param": "allowed_models"},
-            )
-        if default_model not in allowed_models:
-            raise MeshError(
-                code=c.DEFAULT_MODEL_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Default model '{default_model}' is not in allowed models list",
-                details={"default_model": default_model, "allowed": allowed_models},
-            )
-    else:
-        if row["adapter"] == "none":
-            allowed_models = []
-            default_model = None
-        elif default_model and default_model not in allowed_models:
-            raise MeshError(
-                code=c.DEFAULT_MODEL_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Default model '{default_model}' is not in allowed models list",
-                details={"default_model": default_model, "allowed": allowed_models},
-            )
+    allowed_models, default_model = _validate_agent_models(
+        row["delivery"], row["adapter"], allowed_models, default_model, is_create=False
+    )
 
     # Allowed efforts & Default effort
     allowed_efforts = json.loads(row["allowed_efforts_json"])
     if "allowed_efforts" in ctx.args and ctx.args["allowed_efforts"] is not None:
-        allowed_efforts = ctx.args["allowed_efforts"]
-        if isinstance(allowed_efforts, str):
-            allowed_efforts = [allowed_efforts]
-        if not isinstance(allowed_efforts, list):
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message="Agent 'allowed_efforts' must be a list of strings",
-                details={"param": "allowed_efforts"},
-            )
-        for eff in allowed_efforts:
-            validate_cli_token(eff, "allowed_efforts", max_len=64)
-        allowed_efforts = list(dict.fromkeys(allowed_efforts))
+        allowed_efforts = _parse_allowed_efforts(ctx.args["allowed_efforts"])
 
     default_effort = row["default_effort"]
     if "default_effort" in ctx.args:
@@ -741,48 +728,19 @@ def handle_agent_update(ctx: HandlerContext) -> HandlerResult:
         if default_effort is not None:
             validate_cli_token(default_effort, "default_effort", max_len=64)
 
-    # Check effort vs profile separation (G24)
-    for eff in allowed_efforts:
-        if eff in VALID_PROFILES:
-            raise MeshError(
-                code=c.EFFORT_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Permission profile '{eff}' cannot be used as an effort level",
-                details={"param": "allowed_efforts", "value": eff},
-            )
-    if default_effort:
-        if default_effort in VALID_PROFILES:
-            raise MeshError(
-                code=c.EFFORT_NOT_ALLOWED,
-                exit_code=c.EXIT_USAGE,
-                message=f"Permission profile '{default_effort}' cannot be used as an effort level",
-                details={"param": "default_effort", "value": default_effort},
-            )
-
-    # Check adapter effort support (e.g. vibe / none have none)
     testing_mode = bool(getattr(ctx, "testing_mode", False))
     adapter_opts = json.loads(row["adapter_options_json"]) if row["adapter_options_json"] else {}
     adapter = get_adapter(row["adapter"], testing_mode=testing_mode, options=adapter_opts)
-    effort_cap = adapter.capabilities.get("reasoning_effort")
-    if effort_cap and effort_cap.supported == "no":
-        if default_effort or allowed_efforts:
-            raise EffortUnsupported(row["adapter"])
-    check_adapter_effort_values(adapter, allowed_efforts, "allowed_efforts")
-    check_adapter_effort_values(adapter, [default_effort] if default_effort else [], "default_effort")
-
     # Blind review P2: validate the resolved pair, not only the changed field; narrowing
     # allowed_efforts must not leave a default outside it.
-    if default_effort and default_effort not in allowed_efforts:
-        raise MeshError(
-            code=c.EFFORT_NOT_ALLOWED,
-            exit_code=c.EXIT_USAGE,
-            message=(f"Default effort '{default_effort}' is not in allowed efforts list "
-                     f"(set --default-effort too)"),
-            details={"default_effort": default_effort, "allowed": allowed_efforts},
-        )
-
-    # AGY model effort encoding rule (D17, §14.4)
-    check_agy_model_effort_conflict(row["adapter"], default_model, default_effort)
+    _validate_agent_efforts(
+        adapter,
+        row["adapter"],
+        allowed_efforts,
+        default_effort,
+        default_model,
+        default_err_suffix=" (set --default-effort too)",
+    )
 
     can_lead = row["can_lead"]
     if "can_lead" in ctx.args and ctx.args["can_lead"] is not None:

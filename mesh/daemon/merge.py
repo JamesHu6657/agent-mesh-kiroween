@@ -36,7 +36,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import sqlite3
 import stat
@@ -2385,10 +2384,6 @@ def tests_failed_message(task_id: str, details: Mapping[str, Any]) -> str:
     if log:
         lines.append(f"  log: {log}")
     return "\n".join(lines)
-
-
-def _log_tail(path: str, lines: int = TEST_LOG_TAIL_LINES) -> List[str]:
-    return log_tail_capped(path, lines)[0]
 
 
 def log_tail_capped(path: str, lines: int = TEST_LOG_TAIL_LINES) -> Tuple[List[str], bool]:

@@ -15,7 +15,6 @@ from mesh.core.approvals import (
     get_approval_mode,
     get_delegated_self_approve,
     create_or_get_pending_approval,
-    get_approval_policy,
     get_row_approval_policy,
     validate_delegated_decision_at_consume,
     requested_event_problem,
@@ -84,16 +83,6 @@ def _validate_optional_str(value: Any, param: str, *, max_len: Optional[int] = N
             details={"param": param},
         )
     return value
-
-
-def _validate_evidence_ref(value: Any) -> Optional[str]:
-    validated = _validate_optional_str(value, "evidence_ref", max_len=4000)
-    return redact(validated) if validated else validated
-
-
-def _redact_opt(value: Any) -> Any:
-    """Redact free text supplied with a decision (evidence references included)."""
-    return redact(value) if isinstance(value, str) and value else value
 
 
 def check_approval_replay_authz(

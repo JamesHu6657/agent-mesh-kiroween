@@ -992,7 +992,7 @@ def _step_ws_reservations(conn: sqlite3.Connection, home: str, counts: Dict[str,
     """Reconcile leftover ``ws_res:*`` workspace delete/prune reservations from a prior crash."""
     from mesh.core.gitops import run_git
     from mesh.core.redact import redact_value
-    from mesh.core.workspaces import get_workspaces_root, load_ws_reservations
+    from mesh.core.workspaces import load_ws_reservations
 
     for res_key, doc in load_ws_reservations(conn):
         try:

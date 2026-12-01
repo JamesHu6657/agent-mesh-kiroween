@@ -26,7 +26,7 @@ from mesh.core.grants import (
 )
 from mesh.core.ids import generate_id
 from mesh.core.redact import redact, redact_value
-from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult, require_direct_user
 from mesh.errors import MeshError
 
 MAX_CHAT_TEXT_LEN = 16000
@@ -735,14 +735,24 @@ def handle_chat_list(ctx: HandlerContext) -> HandlerResult:
     )
 
 
-def _require_direct_user(ctx: HandlerContext, cmd: str) -> None:
-    if not (ctx.actor_kind == "user" and ctx.via == "direct"):
+def _require_queue_target_args(ctx: HandlerContext) -> tuple[str, str]:
+    project_id = ctx.args.get("project_id") or ctx.args.get("project")
+    message_id = ctx.args.get("message_id")
+    if not isinstance(project_id, str) or not project_id.strip():
         raise MeshError(
-            code=c.CAPABILITY_MISSING,
-            exit_code=c.EXIT_FORBIDDEN,
-            message=f"Command '{cmd}' requires direct user authentication",
-            details={"cmd": cmd, "required": "user_direct"},
+            code=c.INVALID_ARGUMENT,
+            exit_code=c.EXIT_USAGE,
+            message="Field 'project_id' is required",
+            details={"param": "project_id"},
         )
+    if not isinstance(message_id, str) or not message_id.strip():
+        raise MeshError(
+            code=c.INVALID_ARGUMENT,
+            exit_code=c.EXIT_USAGE,
+            message="Field 'message_id' is required",
+            details={"param": "message_id"},
+        )
+    return project_id.strip(), message_id.strip()
 
 
 def _load_mutable_queued_message(
@@ -830,25 +840,8 @@ def _load_mutable_queued_message(
 
 def handle_chat_queue_cancel(ctx: HandlerContext) -> HandlerResult:
     """Cancel an unconsumed non-approval queued follow-up user message (audit-preserving)."""
-    _require_direct_user(ctx, "chat.queue_cancel")
-    project_id = ctx.args.get("project_id") or ctx.args.get("project")
-    message_id = ctx.args.get("message_id")
-    if not isinstance(project_id, str) or not project_id.strip():
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Field 'project_id' is required",
-            details={"param": "project_id"},
-        )
-    if not isinstance(message_id, str) or not message_id.strip():
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Field 'message_id' is required",
-            details={"param": "message_id"},
-        )
-    pid = project_id.strip()
-    mid = message_id.strip()
+    require_direct_user(ctx, "chat.queue_cancel")
+    pid, mid = _require_queue_target_args(ctx)
     row, meta, outbox_rows = _load_mutable_queued_message(ctx.conn, pid, mid)
 
     now = now_iso_utc()
@@ -898,27 +891,10 @@ def handle_chat_queue_cancel(ctx: HandlerContext) -> HandlerResult:
 
 def handle_chat_queue_edit(ctx: HandlerContext) -> HandlerResult:
     """Edit an unconsumed non-approval queued follow-up user message (audit-preserving)."""
-    _require_direct_user(ctx, "chat.queue_edit")
-    project_id = ctx.args.get("project_id") or ctx.args.get("project")
-    message_id = ctx.args.get("message_id")
-    if not isinstance(project_id, str) or not project_id.strip():
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Field 'project_id' is required",
-            details={"param": "project_id"},
-        )
-    if not isinstance(message_id, str) or not message_id.strip():
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Field 'message_id' is required",
-            details={"param": "message_id"},
-        )
+    require_direct_user(ctx, "chat.queue_edit")
+    pid, mid = _require_queue_target_args(ctx)
     raw_text = _require_chat_text(ctx.args.get("text"), "text")
     new_body = redact(raw_text)
-    pid = project_id.strip()
-    mid = message_id.strip()
     row, meta, outbox_rows = _load_mutable_queued_message(ctx.conn, pid, mid)
 
     now = now_iso_utc()
@@ -984,7 +960,7 @@ def handle_lead_interrupt(ctx: HandlerContext) -> HandlerResult:
     """
     from mesh.daemon.lead_turns import lead_interrupt_meta_key
 
-    _require_direct_user(ctx, "lead.interrupt")
+    require_direct_user(ctx, "lead.interrupt")
     project_id = ctx.args.get("project_id") or ctx.args.get("project")
     run_id_arg = ctx.args.get("run_id")
     raw_steer = ctx.args.get("steer_text")

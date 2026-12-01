@@ -50,11 +50,9 @@ from mesh.core.lead_actions import (
     extract_fallback_reply_text,
     parse_actions,
     parse_final_actions_block,
-    strip_mesh_actions_blocks,
 )
 from mesh.core.leases import get_lease_ttl_s
-from mesh.core.paths import get_install_root
-from mesh.core.prompts import PROMPT_LIMIT_BYTES, pointer_prompt, prompt_strategy
+from mesh.core.prompts import PROMPT_LIMIT_BYTES, prompt_strategy
 from mesh.core.redact import redact, redact_value, register_secret, unregister_secret
 from mesh.core.repos import add_lead_repo_worktree, integration_branch_name, lead_repo_worktree_path
 from mesh.core.settings import LEAD_WAKE_BACKOFF_S
@@ -81,9 +79,6 @@ LEAD_PROMPT_LIMIT_BYTES = PROMPT_LIMIT_BYTES
 
 #: The message type that never triggers a turn by itself (Q8).
 ACTION_FAILED_TYPE = "lead.action_failed"
-
-#: Fast-lane wake message types (Chat-First Batch 1.2): use `lead.chat_wake_debounce_s` (default 0s).
-IMMEDIATE_WAKE_TYPES = ("chat.message", "approval.decided")
 
 #: Run-token expiry grace after the deadline (§7.1).
 RUN_TOKEN_EXPIRY_GRACE_S = 300
@@ -1006,6 +1001,14 @@ def commit_lead_turn(conn: sqlite3.Connection, home: str,
     # --- Effect: run dir, prompt.md, spec.json, spawn, TX B ---
     proc: Optional["subprocess.Popen[Any]"] = None
     try:
+        from mesh.daemon.supervisor import (
+            _write_json,
+            _write_text,
+            apply_cmd_pointer_fallback,
+            register_run_job,
+            register_wrapper,
+        )
+
         ensure_run_dir(run_dir)
         ensure_workspace_dir(lead_dir)
         prompt_path = os.path.join(run_dir, "prompt.md")
@@ -1033,7 +1036,6 @@ def commit_lead_turn(conn: sqlite3.Connection, home: str,
             ),
             options=build_run_options(agent, run_id),
         )
-        from mesh.daemon.supervisor import apply_cmd_pointer_fallback, register_run_job, register_wrapper
         from mesh.platform import ipc as plat_ipc, proc as plat_proc
 
         spec_cmd = adapter.build(request)
@@ -1112,28 +1114,6 @@ def commit_lead_turn(conn: sqlite3.Connection, home: str,
             testing_mode=testing_mode,
         )
     return run_id
-
-
-def _write_text(path: str, text: str, mode: int = 0o600) -> None:
-    from mesh.platform import perms as plat_perms
-
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        os.write(fd, text.encode("utf-8"))
-        os.fsync(fd)
-        if sys.platform == "win32":
-            plat_perms.fchmod_private(fd, mode)
-    finally:
-        os.close(fd)
-    if sys.platform != "win32":
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-
-
-def _write_json(path: str, obj: Any, mode: int = 0o600) -> None:
-    _write_text(path, json.dumps(obj, sort_keys=True) + "\n", mode)
 
 
 def _fail_lead_turn_spawn(conn: sqlite3.Connection, run_id: str, project_id: str,
@@ -2053,12 +2033,6 @@ def _evict_lead_repo_prep(candidate_keys: Any) -> None:
     with _LEAD_REPO_PREP_LOCK:
         for key in [k for k, e in _LEAD_REPO_PREP.items() if e["done"] and k not in candidate_keys]:
             del _LEAD_REPO_PREP[key]
-
-
-def lead_repo_prep_in_flight() -> int:
-    """Worker threads still refreshing a lead `repo/` (tests and diagnostics)."""
-    with _LEAD_REPO_PREP_LOCK:
-        return sum(1 for e in _LEAD_REPO_PREP.values() if not e["done"])
 
 
 def start_lead_turns(conn: sqlite3.Connection, home: str = "",

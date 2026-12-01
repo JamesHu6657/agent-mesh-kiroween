@@ -13,8 +13,6 @@ import mesh.constants as c
 from mesh.adapters.base import (
     AdapterNotInstalled,
     AdapterUnsupported,
-    EffortNotAllowed,
-    EffortUnsupported,
     ProfileUnsupported,
     PromptTooLong,
 )
@@ -23,8 +21,8 @@ from mesh.core.approvals import (
     check_and_consume_approval,
     create_or_get_pending_approval,
 )
-from mesh.core.authz import check_authz, get_agent_capabilities, is_project_lead, lead_run_token_scope
-from mesh.core.clock import now_iso_utc, parse_duration
+from mesh.core.authz import check_authz, get_agent_capabilities, lead_run_token_scope
+from mesh.core.clock import now_iso_utc
 from mesh.core.events import last_rejection, record_event
 from mesh.core.ids import generate_id
 from mesh.core.leases import check_run_session, get_lease_ttl_s, verify_task_lease_and_fence, remember_run_session
@@ -49,7 +47,7 @@ from mesh.core.workspaces import (
     run_code_workspace_plan,
     task_branch_name,
 )
-from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult, parse_wait_timeout
 from mesh.daemon.handlers.inbox import _recheck_wait_authz
 from mesh.daemon.scheduler import ack_window_now, compute_queue_info, fail_queued_task_t6
 from mesh.errors import MeshError
@@ -3075,30 +3073,7 @@ async def handle_task_wait(server: Any, ctx: HandlerContext, reader: Any = None)
             details={"param": "until"},
         )
 
-    timeout_val = ctx.args.get("timeout")
-    if not timeout_val:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--timeout is required for task wait",
-            details={"param": "timeout"},
-        )
-    try:
-        timeout_s = parse_duration(timeout_val)
-    except ValueError:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message=f"Invalid duration format: '{timeout_val}'",
-            details={"param": "timeout"},
-        )
-    if timeout_s <= 0:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Timeout must be greater than zero",
-            details={"param": "timeout"},
-        )
+    timeout_s = parse_wait_timeout(ctx, required=True, label="task wait")
 
     start_mono = time.monotonic()
     end_mono = start_mono + timeout_s
@@ -3151,18 +3126,6 @@ async def handle_task_wait(server: Any, ctx: HandlerContext, reader: Any = None)
                 )
     finally:
         server.active_waits = max(0, getattr(server, "active_waits", 1) - 1)
-
-
-def _get_current_boot_id(conn: sqlite3.Connection) -> str:
-    cur = conn.execute("SELECT id FROM boots WHERE stopped_at IS NULL ORDER BY started_at DESC LIMIT 1;")
-    row = cur.fetchone()
-    if row:
-        return row[0]
-    cur2 = conn.execute("SELECT id FROM boots ORDER BY started_at DESC LIMIT 1;")
-    row2 = cur2.fetchone()
-    if row2:
-        return row2[0]
-    return generate_id("boot")
 
 
 def _count_active_task_runs(conn: sqlite3.Connection, agent_id: Optional[str] = None) -> int:
@@ -3474,6 +3437,8 @@ def handle_task_start(ctx: HandlerContext) -> HandlerResult:
     fence = task["fence_seq"] + 1
     attempt = task["attempt"] + 1
     run_id = generate_id("run")
+    from mesh.daemon.supervisor import _get_current_boot_id
+
     boot_id = _get_current_boot_id(ctx.conn)
     run_dir = os.path.join(ctx.home, "runs", run_id)
 
