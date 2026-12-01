@@ -5,8 +5,9 @@ subprocess (default ``agy acp``), performs the one-shot ACP lifecycle:
 
 1. ``initialize`` (protocolVersion 1, fs read/write false, terminal false)
 2. ``session/new`` (cwd = worktree, mcpServers = [])
-3. optional ``session/set_config_option`` for ``model`` ONLY when advertised by
-   ``session/new``'s ``configOptions``
+3. optional ``session/set_config_option`` for ``model`` when ``--model`` is
+   requested (fails with ``error_kind="model_unsupported"`` before prompting if
+   the requested model is not advertised or not accepted)
 4. ``session/prompt`` with the prompt text read from ``--prompt-file``
 
 Streams ``session/update`` notifications and permission decisions as redacted
@@ -36,7 +37,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from mesh.constants import build_external_env
-from mesh.core.redact import collect_exact_values, redact, redact_value
+from mesh.core.redact import StreamRedactor, collect_exact_values, redact, redact_value
 from mesh.platform import paths as plat_paths
 from mesh.platform import perms as plat_perms
 from mesh.platform import pipe_pump as plat_pipe_pump
@@ -66,50 +67,83 @@ _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 
-_SINGLE_PATH_KEY_NORMS = frozenset({
-    "path",
-    "filepath",
-    "file",
-    "filename",
-    "target",
-    "targetfile",
-    "targetpath",
-    "targeturi",
-    "absolutepath",
+_MOVE_SRC_KEY_NORMS = frozenset({
     "oldpath",
-    "newpath",
     "oldfile",
-    "newfile",
+    "oldfilename",
     "olduri",
-    "newuri",
+    "oldname",
+    "oldlocation",
+    "origpath",
+    "originalpath",
+    "originalfile",
+    "currentpath",
+    "currentfile",
     "src",
     "srcpath",
     "srcfile",
     "srcuri",
+    "srcdir",
+    "srclocation",
     "source",
     "sourcepath",
     "sourcefile",
     "sourceuri",
-    "destination",
-    "destinationpath",
-    "destinationfile",
-    "destinationuri",
+    "sourcedir",
+    "sourcelocation",
+    "sourcename",
+    "from",
+    "frompath",
+    "fromfile",
+    "fromuri",
+    "fromlocation",
+})
+_MOVE_DST_KEY_NORMS = frozenset({
+    "newpath",
+    "newfile",
+    "newfilename",
+    "newuri",
+    "newname",
+    "newlocation",
     "dest",
     "destpath",
     "destfile",
     "desturi",
+    "destdir",
+    "destlocation",
+    "destname",
+    "destination",
+    "destinationpath",
+    "destinationfile",
+    "destinationuri",
+    "destinationdir",
+    "destinationlocation",
+    "destinationname",
     "dst",
     "dstpath",
     "dstfile",
     "dsturi",
-    "from",
+    "dstdir",
     "to",
-    "frompath",
     "topath",
-    "fromfile",
     "tofile",
-    "fromuri",
     "touri",
+    "tolocation",
+    "target",
+    "targetpath",
+    "targetfile",
+    "targeturi",
+    "targetdir",
+    "targetname",
+    "renameto",
+    "moveto",
+})
+_GENERIC_PATH_KEY_NORMS = frozenset({
+    "path",
+    "filepath",
+    "file",
+    "filename",
+    "absolutepath",
     "uri",
     "fileuri",
     "dirpath",
@@ -120,6 +154,7 @@ _SINGLE_PATH_KEY_NORMS = frozenset({
     "workdir",
     "cwd",
 })
+_SINGLE_PATH_KEY_NORMS = _MOVE_SRC_KEY_NORMS | _MOVE_DST_KEY_NORMS | _GENERIC_PATH_KEY_NORMS
 _LIST_PATH_KEY_NORMS = frozenset({
     "paths",
     "files",
@@ -134,7 +169,28 @@ _NESTED_EDIT_LIST_KEY_NORMS = frozenset({
     "edits",
     "changes",
     "operations",
+    "moves",
+    "renames",
 })
+_DYNAMIC_PATH_SUFFIXES = ("path", "file", "filename", "uri", "location")
+_DYNAMIC_DIR_SUFFIXES = ("dir", "directory", "folder")
+_BOOL_FLAG_PREFIXES = (
+    "is",
+    "has",
+    "allow",
+    "create",
+    "overwrite",
+    "require",
+    "preserve",
+    "keep",
+    "ignore",
+    "skip",
+    "delete",
+    "remove",
+    "follow",
+)
+_SRC_KEY_PREFIXES = ("old", "src", "source", "from", "orig", "current")
+_DST_KEY_PREFIXES = ("new", "dest", "dst", "to", "target", "rename", "move")
 
 
 _TRACKED_TOOL_CALL_FIELDS = (
@@ -309,6 +365,26 @@ def _norm_key(key: str) -> str:
     return key.lower().replace("_", "").replace("-", "")
 
 
+def _classify_path_key(norm: str, val: Any) -> Optional[str]:
+    """Classify a normalized dict key as ``'src'``, ``'dst'``, ``'generic'``, or ``None``."""
+    if norm in _MOVE_SRC_KEY_NORMS:
+        return "src"
+    if norm in _MOVE_DST_KEY_NORMS:
+        return "dst"
+    if norm in _GENERIC_PATH_KEY_NORMS:
+        return "generic"
+    if not norm.startswith(_BOOL_FLAG_PREFIXES):
+        if norm.endswith(_DYNAMIC_PATH_SUFFIXES) or (
+            norm.endswith(_DYNAMIC_DIR_SUFFIXES) and isinstance(val, str)
+        ):
+            if norm.startswith(_SRC_KEY_PREFIXES):
+                return "src"
+            if norm.startswith(_DST_KEY_PREFIXES):
+                return "dst"
+            return "generic"
+    return None
+
+
 def _extract_paths_from_dict(
     mapping: Dict[str, Any],
     paths: List[str],
@@ -322,15 +398,7 @@ def _extract_paths_from_dict(
         if not isinstance(key, str):
             continue
         norm = _norm_key(key)
-        if norm in _SINGLE_PATH_KEY_NORMS:
-            if val is None:
-                continue
-            if isinstance(val, str):
-                found_path_key = True
-                paths.append(val)
-            else:
-                malformed = True
-        elif norm in _LIST_PATH_KEY_NORMS:
+        if norm in _LIST_PATH_KEY_NORMS:
             if val is None:
                 continue
             if not isinstance(val, list):
@@ -359,9 +427,111 @@ def _extract_paths_from_dict(
                         malformed = True
                 else:
                     malformed = True
+        elif _classify_path_key(norm, val) is not None:
+            if val is None:
+                continue
+            if isinstance(val, str):
+                found_path_key = True
+                paths.append(val)
+            else:
+                malformed = True
     if require_path_key and not found_path_key:
         malformed = True
     return malformed
+
+
+def _resolve_worktree_path_key(raw_path: str, worktree: str) -> str:
+    ws_real = os.path.realpath(worktree)
+    candidate = raw_path if os.path.isabs(raw_path) else os.path.join(ws_real, raw_path)
+    return os.path.normcase(os.path.realpath(candidate))
+
+
+def _dict_has_move_endpoints(mapping: Dict[str, Any], worktree: str) -> Tuple[bool, bool]:
+    """Return ``(has_any_path, has_complete_move_endpoints)`` for a move/rename dict.
+
+    A move/rename call must expose both source and destination endpoints (never
+    approving on a single in-worktree endpoint).
+    """
+    src_paths: List[str] = []
+    dst_paths: List[str] = []
+    generic_paths: List[str] = []
+    list_paths: List[str] = []
+    nested_has_any = False
+    nested_complete = True
+    nested_count = 0
+
+    for key, val in mapping.items():
+        if not isinstance(key, str) or val is None:
+            continue
+        norm = _norm_key(key)
+        if norm in _LIST_PATH_KEY_NORMS:
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str):
+                        list_paths.append(item)
+                    elif isinstance(item, dict):
+                        _extract_paths_from_dict(item, list_paths, require_path_key=False)
+        elif norm in _NESTED_EDIT_LIST_KEY_NORMS:
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        nested_count += 1
+                        item_any, item_ok = _dict_has_move_endpoints(item, worktree)
+                        if item_any:
+                            nested_has_any = True
+                        if not item_ok:
+                            nested_complete = False
+        else:
+            role = _classify_path_key(norm, val)
+            if role == "src" and isinstance(val, str):
+                src_paths.append(val)
+            elif role == "dst" and isinstance(val, str):
+                dst_paths.append(val)
+            elif role == "generic" and isinstance(val, str):
+                generic_paths.append(val)
+
+    has_any = bool(src_paths or dst_paths or generic_paths or list_paths or nested_has_any)
+    if nested_count > 0 and not nested_complete:
+        return has_any, False
+
+    if src_paths and dst_paths:
+        return has_any, True
+    if src_paths and generic_paths:
+        return has_any, True
+    if generic_paths and dst_paths:
+        return has_any, True
+    if list_paths and not src_paths and not dst_paths and not generic_paths:
+        distinct = {_resolve_worktree_path_key(p, worktree) for p in list_paths}
+        return has_any, len(distinct) >= 2
+    if nested_count > 0 and nested_complete and not src_paths and not dst_paths and not generic_paths:
+        return has_any, True
+    return has_any, False
+
+
+def _move_endpoints_complete(tool_call: Dict[str, Any], worktree: str) -> bool:
+    """Return True iff a ``move`` tool call specifies both source and destination endpoints."""
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, dict):
+        raw_has_any, raw_complete = _dict_has_move_endpoints(raw_input, worktree)
+        if raw_has_any:
+            return raw_complete
+
+    # No path fields in rawInput: require at least 2 distinct endpoints in locations/content diffs
+    fallback_paths: List[str] = []
+    locations = tool_call.get("locations")
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                _extract_paths_from_dict(loc, fallback_paths, require_path_key=False)
+    content = tool_call.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                raw_type = item.get("type")
+                if isinstance(raw_type, str) and raw_type.strip().lower() == "diff":
+                    _extract_paths_from_dict(item, fallback_paths, require_path_key=False)
+    distinct = {_resolve_worktree_path_key(p, worktree) for p in fallback_paths}
+    return len(distinct) >= 2
 
 
 def _extract_tool_paths(tool_call: Dict[str, Any]) -> Tuple[List[str], bool]:
@@ -510,6 +680,9 @@ def decide_permission(
                 if outside:
                     want_allow = False
                     reason = "edit target outside worktree"
+                elif kind == "move" and not _move_endpoints_complete(tool_call, worktree):
+                    want_allow = False
+                    reason = "move missing source or destination endpoint (fail closed)"
                 else:
                     want_allow = True
                     reason = f"edit allows '{kind}' within worktree"
@@ -528,7 +701,7 @@ def decide_permission(
         reason = f"unknown profile '{profile}' (fail closed)"
 
     if want_allow:
-        chosen = _pick_option_id(options, ("allow_once", "allow_always"))
+        chosen = _pick_option_id(options, ("allow_once",))
         if chosen is not None:
             return {
                 "allowed": True,
@@ -537,7 +710,7 @@ def decide_permission(
                 "outcome": {"outcome": "selected", "optionId": chosen},
                 "reason": reason,
             }
-        # Fail closed when agent offers no allow option
+        # Fail closed when agent offers no allow_once option (never fall back to allow_always)
         reject_id = _pick_option_id(options, ("reject_once", "reject_always"))
         outcome = {"outcome": "selected", "optionId": reject_id} if reject_id else {"outcome": "cancelled"}
         return {
@@ -545,7 +718,7 @@ def decide_permission(
             "kind": kind or "unknown",
             "option_id": reject_id,
             "outcome": outcome,
-            "reason": "no allow option offered (fail closed)",
+            "reason": "no allow_once option offered (fail closed)",
         }
 
     reject_id = _pick_option_id(options, ("reject_once", "reject_always"))
@@ -559,13 +732,24 @@ def decide_permission(
     }
 
 
-def _find_model_config_option(session_result: Any, requested_model: str) -> Optional[Tuple[str, str]]:
-    """Return ``(config_id, value)`` if ``session/new`` advertises model selection via ``configOptions``."""
+def _inspect_model_config_options(
+    session_result: Any,
+    requested_model: str,
+) -> Tuple[Optional[Tuple[str, str]], List[str]]:
+    """Inspect ``session/new`` ``configOptions`` for model selection.
+
+    Returns ``(match, advertised)`` where ``match`` is ``(config_id, value)`` if
+    *requested_model* is advertised, else ``None``, and ``advertised`` lists all
+    advertised model values (deduplicated, in order).
+    """
     if not isinstance(session_result, dict) or not requested_model:
-        return None
+        return None, []
     config_options = session_result.get("configOptions")
     if not isinstance(config_options, list):
-        return None
+        return None, []
+    advertised: List[str] = []
+    seen = set()
+    match: Optional[Tuple[str, str]] = None
     for opt in config_options:
         if not isinstance(opt, dict):
             continue
@@ -578,20 +762,30 @@ def _find_model_config_option(session_result: Any, requested_model: str) -> Opti
         raw_choices = opt.get("options")
         if not isinstance(raw_choices, list):
             continue
-        advertised: List[str] = []
+        local_choices: List[str] = []
         for entry in raw_choices:
             if not isinstance(entry, dict):
                 continue
             if isinstance(entry.get("value"), str):
-                advertised.append(entry["value"])
+                local_choices.append(entry["value"])
             nested = entry.get("options")
             if isinstance(nested, list):
                 for sub in nested:
                     if isinstance(sub, dict) and isinstance(sub.get("value"), str):
-                        advertised.append(sub["value"])
-        if requested_model in advertised:
-            return opt_id, requested_model
-    return None
+                        local_choices.append(sub["value"])
+        for v in local_choices:
+            if v not in seen:
+                seen.add(v)
+                advertised.append(v)
+        if match is None and requested_model in local_choices:
+            match = (opt_id, requested_model)
+    return match, advertised
+
+
+def _find_model_config_option(session_result: Any, requested_model: str) -> Optional[Tuple[str, str]]:
+    """Return ``(config_id, value)`` if ``session/new`` advertises model selection via ``configOptions``."""
+    match, _ = _inspect_model_config_options(session_result, requested_model)
+    return match
 
 
 def _extract_chunk_text(update: Dict[str, Any]) -> str:
@@ -658,9 +852,26 @@ class _EventsWriter:
         except OSError:
             pass
         if self.emit_stdout:
+            text = line.decode("utf-8", errors="replace")
             try:
-                sys.stdout.write(line.decode("utf-8", errors="replace"))
+                sys.stdout.write(text)
                 sys.stdout.flush()
+            except UnicodeEncodeError:
+                try:
+                    ascii_line = (
+                        json.dumps(safe_event, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                        + "\n"
+                    )
+                    sys.stdout.write(ascii_line)
+                    sys.stdout.flush()
+                except (OSError, UnicodeEncodeError):
+                    try:
+                        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                        safe_text = text.encode(enc, errors="backslashreplace").decode(enc, errors="replace")
+                        sys.stdout.write(safe_text)
+                        sys.stdout.flush()
+                    except (OSError, UnicodeError, LookupError):
+                        pass
             except OSError:
                 pass
 
@@ -943,12 +1154,13 @@ def run_acp_session(
     usage_info: Optional[Dict[str, Any]] = None
     tracked_tool_calls: Dict[str, Dict[str, Any]] = {}
     terminated_signal: List[int] = []
-    cancel_event = threading.Event()
     stop_flag = threading.Event()
     stderr_buf = bytearray()
     stderr_lock = threading.Lock()
     cancel_ack = False
     events_writer: Optional[_EventsWriter] = None
+    chunk_redactor = StreamRedactor(exact_values=exact_values, jsonl=True)
+    pending_chunk_session_id: Optional[str] = None
 
     proc: Optional[subprocess.Popen[bytes]] = None
     job: Any = None
@@ -959,12 +1171,8 @@ def run_acp_session(
     prev_handlers: Dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         def _on_sig(signum: int, _frame: Any) -> None:
+            # Lock-free flag only: never acquire Queue/Lock/Condition in a signal handler.
             terminated_signal.append(signum)
-            cancel_event.set()
-            try:
-                out_queue.put_nowait(("signal", signum))
-            except queue.Full:
-                pass
 
         for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGBREAK", None)):
             if sig is None:
@@ -996,32 +1204,78 @@ def run_acp_session(
                     collected_text_bytes += len(clipped.encode("utf-8"))
             text_truncated = True
 
+    def _emit_redacted_chunk(text: str) -> None:
+        if not text:
+            return
+        _append_text(text)
+        _write_event({
+            "event": "session_update",
+            "params": {
+                "sessionId": pending_chunk_session_id or result_doc["session_id"] or "",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        })
+
+    def _flush_chunk_redactor() -> None:
+        flushed = chunk_redactor.flush()
+        if flushed:
+            _emit_redacted_chunk(flushed)
+
     def _send_json(msg: Dict[str, Any]) -> None:
         assert proc is not None and proc.stdin is not None
-        payload = (_json_dumps_safe(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = (_json_dumps_safe(msg, separators=(",", ":")) + "\n").encode("utf-8", errors="backslashreplace")
         proc.stdin.write(payload)
         proc.stdin.flush()
 
     def _handle_incoming_message(msg: Dict[str, Any]) -> None:
-        nonlocal usage_info
+        nonlocal usage_info, pending_chunk_session_id
         method = msg.get("method")
         if method == "session/update":
             params = msg.get("params")
             if isinstance(params, dict):
-                _write_event({"event": "session_update", "params": params})
                 update = params.get("update")
                 if isinstance(update, dict):
                     utype = update.get("sessionUpdate")
                     if utype == "agent_message_chunk":
-                        _append_text(_extract_chunk_text(update))
-                    elif utype in ("tool_call", "tool_call_update"):
-                        _record_tool_call(tracked_tool_calls, update)
+                        if isinstance(params.get("sessionId"), str):
+                            pending_chunk_session_id = params["sessionId"]
+                        chunk_text = _extract_chunk_text(update)
+                        if chunk_text:
+                            redacted_piece = chunk_redactor.feed(chunk_text)
+                            if redacted_piece:
+                                _emit_redacted_chunk(redacted_piece)
+                        raw_content = update.get("content")
+                        if isinstance(raw_content, list):
+                            non_text = [
+                                item for item in raw_content
+                                if not (isinstance(item, dict) and item.get("type") == "text")
+                            ]
+                            if non_text:
+                                _write_event({
+                                    "event": "session_update",
+                                    "params": {
+                                        "sessionId": pending_chunk_session_id or result_doc["session_id"] or "",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": non_text,
+                                        },
+                                    },
+                                })
+                    else:
+                        _write_event({"event": "session_update", "params": params})
+                        if utype in ("tool_call", "tool_call_update"):
+                            _record_tool_call(tracked_tool_calls, update)
                     if isinstance(update.get("usage"), dict):
                         usage_info = dict(update["usage"])
                     elif utype == "usage_update":
                         u_dict = {k: v for k, v in update.items() if k != "sessionUpdate"}
                         if u_dict:
                             usage_info = u_dict
+                else:
+                    _write_event({"event": "session_update", "params": params})
             return
 
         if method == "session/request_permission" and "id" in msg:
@@ -1080,17 +1334,17 @@ def run_acp_session(
         phase_timeout_s: float,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
         while True:
-            if cancel_event.is_set() or stop_flag.is_set() or terminated_signal:
+            if stop_flag.is_set() or terminated_signal:
                 return None, "terminated", "terminated"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None, f"timeout during {phase} after {phase_timeout_s:.1f}s", "timeout"
             try:
-                kind, payload = out_queue.get(timeout=min(0.25, remaining))
+                kind, payload = out_queue.get(timeout=min(0.05, remaining))
             except queue.Empty:
                 continue
 
-            if kind == "signal":
+            if stop_flag.is_set() or terminated_signal:
                 return None, "terminated", "terminated"
             if kind == "eof":
                 return None, f"agent exited unexpectedly during {phase}", "agent_exit"
@@ -1149,10 +1403,8 @@ def run_acp_session(
             if remaining <= 0:
                 return False
             try:
-                kind, payload = out_queue.get(timeout=min(0.1, remaining))
+                kind, payload = out_queue.get(timeout=min(0.05, remaining))
             except queue.Empty:
-                continue
-            if kind == "signal":
                 continue
             if kind in ("eof", "read_error"):
                 return False
@@ -1172,6 +1424,7 @@ def run_acp_session(
             if not isinstance(cmsg, dict):
                 return False
             if _is_matching_response(cmsg, prompt_req_id):
+                _flush_chunk_redactor()
                 if cmsg.get("error") is None and isinstance(cmsg.get("result"), dict):
                     sr = cmsg["result"].get("stopReason")
                     if isinstance(sr, str):
@@ -1345,11 +1598,35 @@ def run_acp_session(
                         result_doc["session_id"] = session_id
                         _write_event({"event": "session_created", "session_id": session_id})
 
-                        # Optional model selection via advertised configOptions only
+                        # Model selection: fail closed with model_unsupported if requested
+                        # model is not advertised or not accepted before prompting.
                         config_err = False
                         if model:
-                            found_cfg = _find_model_config_option(sess_res, model)
-                            if found_cfg is not None:
+                            found_cfg, advertised_models = _inspect_model_config_options(sess_res, model)
+                            if found_cfg is None:
+                                if advertised_models:
+                                    sample = ", ".join(advertised_models[:10])
+                                    if len(advertised_models) > 10:
+                                        sample += ", ..."
+                                    err_msg = (
+                                        f"requested model {model!r} is not supported by agent "
+                                        f"(advertised: {sample})"
+                                    )
+                                else:
+                                    err_msg = (
+                                        f"requested model {model!r} is not supported: "
+                                        "agent did not advertise model selection"
+                                    )
+                                result_doc["error"] = err_msg
+                                result_doc["error_kind"] = "model_unsupported"
+                                _write_event({
+                                    "event": "model_unsupported",
+                                    "model": model,
+                                    "reason": err_msg,
+                                })
+                                exit_code = 1
+                                config_err = True
+                            else:
                                 cfg_id, cfg_val = found_cfg
                                 req_id += 1
                                 _send_json({
@@ -1376,17 +1653,52 @@ def run_acp_session(
                                 elif cfg_resp.get("error") is not None:
                                     rpc_err = cfg_resp["error"]
                                     msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
-                                    result_doc["error"] = f"session/set_config_option RPC error: {msg_txt}"
-                                    result_doc["error_kind"] = "rpc_error"
+                                    err_msg = f"requested model {model!r} rejected by agent: {msg_txt}"
+                                    result_doc["error"] = err_msg
+                                    result_doc["error_kind"] = "model_unsupported"
+                                    _write_event({
+                                        "event": "model_unsupported",
+                                        "model": model,
+                                        "reason": err_msg,
+                                    })
                                     exit_code = 1
                                     config_err = True
                                 else:
-                                    result_doc["model_applied"] = True
-                                    _write_event({
-                                        "event": "model_configured",
-                                        "config_id": cfg_id,
-                                        "model": cfg_val,
-                                    })
+                                    cfg_res = (
+                                        cfg_resp.get("result")
+                                        if isinstance(cfg_resp.get("result"), dict)
+                                        else {}
+                                    )
+                                    returned_opts = cfg_res.get("configOptions")
+                                    mismatched_cur: Optional[str] = None
+                                    if isinstance(returned_opts, list):
+                                        for ropt in returned_opts:
+                                            if isinstance(ropt, dict) and ropt.get("id") == cfg_id:
+                                                cur_val = ropt.get("currentValue")
+                                                if isinstance(cur_val, str) and cur_val != cfg_val:
+                                                    mismatched_cur = cur_val
+                                                break
+                                    if mismatched_cur is not None:
+                                        err_msg = (
+                                            f"requested model {model!r} was not accepted by agent "
+                                            f"(active model remains {mismatched_cur!r})"
+                                        )
+                                        result_doc["error"] = err_msg
+                                        result_doc["error_kind"] = "model_unsupported"
+                                        _write_event({
+                                            "event": "model_unsupported",
+                                            "model": model,
+                                            "reason": err_msg,
+                                        })
+                                        exit_code = 1
+                                        config_err = True
+                                    else:
+                                        result_doc["model_applied"] = True
+                                        _write_event({
+                                            "event": "model_configured",
+                                            "config_id": cfg_id,
+                                            "model": cfg_val,
+                                        })
 
                         if not config_err:
                             # 3. session/prompt
@@ -1416,6 +1728,7 @@ def run_acp_session(
                                 result_doc["error_kind"] = "rpc_error"
                                 exit_code = 1
                             else:
+                                _flush_chunk_redactor()
                                 prompt_res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
                                 stop_reason = prompt_res.get("stopReason")
                                 result_doc["stop_reason"] = stop_reason if isinstance(stop_reason, str) else None
@@ -1471,6 +1784,7 @@ def run_acp_session(
                         except OSError:
                             pass
 
+            _flush_chunk_redactor()
             result_doc["final_text"] = redact(
                 "".join(collected_text_parts),
                 exact_values=exact_values,

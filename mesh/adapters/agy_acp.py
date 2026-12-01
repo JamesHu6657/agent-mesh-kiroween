@@ -9,9 +9,10 @@ adapter's behavior.
   ``elevated`` raise ``ProfileUnsupported``.
 - Effort: unsupported (``reasoning_effort`` capability is ``supported="no"``;
   ``build()`` raises ``EffortUnsupported`` if ``req.effort`` is passed).
-- Model: forwarded to ``acp_client --model`` and applied only if the ACP agent
-  advertises a model option in ``session/new`` ``configOptions`` (no guessed
-  CLI flags).
+- Model: forwarded to ``acp_client --model`` and applied via ``session/set_config_option``
+  when advertised in ``session/new`` ``configOptions`` (fails with
+  ``error_kind="model_unsupported"`` before prompting if not advertised/accepted;
+  no guessed CLI flags).
 - Probe: runs only ``<bin> --version`` and ``<bin> --help`` (never spawns
   ``agy acp``), and honors ``tests/shims/`` tripwires via ``stop_on_tripwire``.
 """
@@ -26,6 +27,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from mesh.adapters import vendor_stream as vs
+from mesh.core.redact import redact
 from mesh.adapters.base import (
     Adapter,
     Capability,
@@ -153,7 +155,7 @@ def _scan_events_fallback(
                     out["stop_reason"] = sr
             elif etype == "events_truncated":
                 out["events_truncated"] = True
-    out["text"] = "".join(text_parts)
+    out["text"] = redact("".join(text_parts), jsonl=True)
     return out
 
 
@@ -289,11 +291,14 @@ class AgyAcpAdapter(Adapter):
 
         raw_sid = doc.get("session_id")
         session_id = raw_sid if is_safe_cli_token(raw_sid) else None
-        final_text = doc.get("final_text") if isinstance(doc.get("final_text"), str) else ""
+        raw_final_text = doc.get("final_text") if isinstance(doc.get("final_text"), str) else ""
+        final_text = redact(raw_final_text, jsonl=True)
         stop_reason = doc.get("stop_reason") if isinstance(doc.get("stop_reason"), str) else None
-        error_msg = doc.get("error") if isinstance(doc.get("error"), str) and doc.get("error") else None
+        raw_error_msg = doc.get("error") if isinstance(doc.get("error"), str) and doc.get("error") else None
+        error_msg = redact(raw_error_msg, jsonl=True) if raw_error_msg is not None else None
         error_kind = doc.get("error_kind") if isinstance(doc.get("error_kind"), str) else None
-        stderr_tail = doc.get("stderr_tail") if isinstance(doc.get("stderr_tail"), str) else ""
+        raw_stderr_tail = doc.get("stderr_tail") if isinstance(doc.get("stderr_tail"), str) else ""
+        stderr_tail = redact(raw_stderr_tail, jsonl=True) if raw_stderr_tail else ""
 
         usage_out: Dict[str, Any] = {
             "source": "result",
@@ -329,6 +334,8 @@ class AgyAcpAdapter(Adapter):
         meaning: Optional[str] = None
         if error_kind in ("timeout", "terminated"):
             meaning = vs.INCOMPLETE
+        elif error_kind == "model_unsupported":
+            meaning = vs.RUN_ERROR
         elif error_msg is not None:
             classified = vs.classify_error_text(error_msg) or vs.classify_error_text(stderr_tail)
             if classified:

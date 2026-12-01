@@ -189,6 +189,16 @@ def main() -> int:
                     "id": req_id,
                     "error": {"code": -32602, "message": "Invalid model option"},
                 })
+            elif os.environ.get("FAKE_ACP_KEEP_MODEL") == "1":
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "configOptions": [
+                            {"id": "model", "category": "model", "currentValue": "gemini-default"}
+                        ]
+                    },
+                })
             else:
                 selected_model = str(params.get("value") or "")
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
@@ -350,6 +360,23 @@ def main() -> int:
 
             if mode == "secret_redact":
                 _send_chunk(session_id, "token=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "secret_split_chunks":
+                mesh_tok = os.environ.get("FAKE_ACP_SECRET_VAL", "mesh-exact-token-9876543210")
+                mid = len(mesh_tok) // 2
+                _send_chunk(session_id, "lead sk-ant-")
+                _send_chunk(session_id, "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 mid ")
+                _send_chunk(session_id, f"exact={mesh_tok[:mid]}")
+                _send_chunk(session_id, f"{mesh_tok[mid:]}\n")
+                _send_chunk(session_id, "url=https://alice:splitpass_")
+                _send_chunk(session_id, "secret_999@example.com/repo tail")
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "unicode_stream":
+                _send_chunk(session_id, "hello \u2603 \U0001f680 \u4e2d\u6587\n")
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
                 continue
 
@@ -538,10 +565,11 @@ def main() -> int:
                         tool_call["kind"] = kind
                     if perm_path:
                         tool_call["locations"] = [{"path": perm_path}]
-                    options: List[Dict[str, str]] = [
-                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
-                        {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
-                    ]
+                    only_allow_always = os.environ.get("FAKE_ACP_ONLY_ALLOW_ALWAYS") == "1"
+                    options: List[Dict[str, str]] = []
+                    if not only_allow_always:
+                        options.append({"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"})
+                    options.append({"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"})
                     if not no_reject:
                         options.extend([
                             {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},

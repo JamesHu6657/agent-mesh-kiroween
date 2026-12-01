@@ -6,6 +6,7 @@ Real ``agy`` is NEVER invoked.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -329,6 +330,7 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         )
 
         # 3. Common source/target path keys (from, to, src, srcPath, srcFile, srcUri, target)
+        in_file2 = os.path.join(self.worktree, "src", "renamed.py")
         d_move_from_to = acp_client.decide_permission(
             "edit",
             self._params(
@@ -340,14 +342,15 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         )
         self.assertFalse(d_move_from_to["allowed"])
 
+        # Single-endpoint move MUST fail closed even when that single endpoint is inside worktree
         for key in ("from", "to", "src", "srcPath", "srcFile", "srcUri", "target", "destFile", "dstFile"):
-            self.assertTrue(
+            self.assertFalse(
                 acp_client.decide_permission(
                     "edit",
                     self._params("move", raw_input={key: in_file}),
                     self.worktree,
                 )["allowed"],
-                f"{key} inside worktree should be allowed",
+                f"move with only single endpoint {key!r} must fail closed",
             )
             self.assertFalse(
                 acp_client.decide_permission(
@@ -357,6 +360,113 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
                 )["allowed"],
                 f"{key} outside worktree must be denied",
             )
+
+        # Paired source + destination inside worktree -> ALLOWED
+        for src_k, dst_k in (
+            ("from", "to"),
+            ("src", "dest"),
+            ("srcPath", "destFile"),
+            ("srcFile", "dstFile"),
+            ("source", "target"),
+            ("oldPath", "newPath"),
+            ("path", "newPath"),
+            ("oldPath", "path"),
+            ("oldPath", "newName"),
+        ):
+            dst_val = "renamed.py" if dst_k == "newName" else in_file2
+            self.assertTrue(
+                acp_client.decide_permission(
+                    "edit",
+                    self._params("move", raw_input={src_k: in_file, dst_k: dst_val}),
+                    self.worktree,
+                )["allowed"],
+                f"move ({src_k!r}, {dst_k!r}) inside worktree should be allowed",
+            )
+
+    def test_move_rename_requires_every_endpoint_inside_worktree(self) -> None:
+        in_a = os.path.join(self.worktree, "src", "a.py")
+        in_b = os.path.join(self.worktree, "src", "b.py")
+
+        # 1. Single in-worktree endpoint in locations or rawInput must NOT approve move
+        for tc_kwargs in (
+            {"locations": [{"path": in_a}]},
+            {"locations": [{"path": in_a}, {"path": in_a}]},
+            {"locations": [{"path": in_a}], "raw_input": {"from": in_a}},
+            {"locations": [{"path": in_a}], "raw_input": {"newPath": in_b}},
+            {"raw_input": {"path": in_a}},
+            {"raw_input": {"oldPath": in_a}},
+            {"raw_input": {"newPath": in_b}},
+            {"raw_input": {"paths": [in_a]}},
+            {"raw_input": {"paths": [in_a, in_a]}},
+            {"raw_input": {"moves": [{"from": in_a}]}},
+            {"raw_input": {"moves": [{"from": in_a, "to": in_b}, {"from": in_a}]}},
+            {"content": [{"type": "diff", "path": in_a, "newText": "x"}]},
+        ):
+            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
+            self.assertFalse(d["allowed"], f"incomplete move {tc_kwargs!r} must be denied")
+
+        # 2. Either endpoint outside worktree or extra path-like field outside -> DENIED
+        for tc_kwargs in (
+            {"raw_input": {"from": self.outside, "to": in_b}},
+            {"raw_input": {"from": in_a, "to": self.outside}},
+            {"raw_input": {"oldPath": in_a, "newPath": in_b, "destDir": self.outside}},
+            {"raw_input": {"oldPath": in_a, "newPath": in_b, "backup_file_path": self.outside}},
+            {"raw_input": {"oldPath": in_a, "newName": "../outside.py"}},
+            {"locations": [{"path": in_a}, {"path": self.outside}]},
+            {"locations": [{"path": self.outside}], "raw_input": {"from": in_a, "to": in_b}},
+            {
+                "raw_input": {"from": in_a, "to": in_b},
+                "content": [{"type": "diff", "path": self.outside, "newText": "bad"}],
+            },
+            {"raw_input": {"moves": [{"from": in_a, "to": in_b}, {"from": in_a, "to": self.outside}]}},
+        ):
+            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
+            self.assertFalse(d["allowed"], f"escaping move {tc_kwargs!r} must be denied")
+
+        # 3. Every endpoint inside worktree -> ALLOWED
+        for tc_kwargs in (
+            {"locations": [{"path": in_a}, {"path": in_b}]},
+            {"locations": [{"path": in_a}], "raw_input": {"from": in_a, "to": in_b}},
+            {"raw_input": {"source_file": in_a, "dest_file": in_b, "overwrite": True}},
+            {"raw_input": {"moves": [{"from": in_a, "to": in_b}]}},
+            {"raw_input": {"paths": [in_a, in_b]}},
+        ):
+            d = acp_client.decide_permission("edit", self._params("move", **tc_kwargs), self.worktree)
+            self.assertTrue(d["allowed"], f"in-worktree move {tc_kwargs!r} should be allowed: {d}")
+
+    def test_never_selects_allow_always_when_allow_once_absent(self) -> None:
+        in_file = os.path.join(self.worktree, "src", "a.py")
+        opts_with_reject = [
+            {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+            {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+        ]
+        opts_only_allow_always = [
+            {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+        ]
+
+        for profile, tc in (
+            ("readonly", {"toolCallId": "tc1", "kind": "read"}),
+            ("edit", {"toolCallId": "tc2", "kind": "edit", "locations": [{"path": in_file}]}),
+            ("unrestricted", {"toolCallId": "tc3", "kind": "execute"}),
+        ):
+            d_rej = acp_client.decide_permission(
+                profile,
+                {"sessionId": "s1", "toolCall": tc, "options": opts_with_reject},
+                self.worktree,
+            )
+            self.assertFalse(d_rej["allowed"], (profile, d_rej))
+            self.assertEqual(d_rej["outcome"], {"outcome": "selected", "optionId": "reject-once"})
+            self.assertNotEqual(d_rej["option_id"], "allow-always")
+
+            d_can = acp_client.decide_permission(
+                profile,
+                {"sessionId": "s1", "toolCall": tc, "options": opts_only_allow_always},
+                self.worktree,
+            )
+            self.assertFalse(d_can["allowed"], (profile, d_can))
+            self.assertEqual(d_can["outcome"], {"outcome": "cancelled"})
+            self.assertIsNone(d_can["option_id"])
 
     def test_path_containment_rejects_tilde_uri_drive_relative_and_symlinks(self) -> None:
         # Tilde paths (P2-3)
@@ -608,7 +718,7 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertEqual(un_outcomes[2]["reply"]["outcome"], {"outcome": "selected", "optionId": "reject-once"})
 
     def test_model_applied_only_when_advertised_in_session_config(self) -> None:
-        # Advertised -> applied via session/set_config_option
+        # 1. Advertised and accepted -> applied via session/set_config_option
         rc1, doc1 = acp_client.run_acp_session(
             agent_argv=_fake_agent_argv(),
             prompt_text="hi",
@@ -623,7 +733,8 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertTrue(doc1["model_applied"])
         self.assertIn("model=gemini-acp-pro", doc1["final_text"])
 
-        # Not advertised -> no guessed RPC/flag, still succeeds with model_applied=False
+        # 2. Not advertised -> fail before prompting with error_kind="model_unsupported"
+        trace_unadv = os.path.join(self.tmp, "trace_unadv.jsonl")
         rc2, doc2 = acp_client.run_acp_session(
             agent_argv=_fake_agent_argv(),
             prompt_text="hi",
@@ -632,10 +743,151 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
             profile="readonly",
             model="gemini-acp-pro",
             timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "happy",
+                "FAKE_ACP_ADVERTISE_MODEL": "0",
+                "FAKE_ACP_TRACE": trace_unadv,
+            }),
+        )
+        self.assertEqual(rc2, 1, doc2)
+        self.assertFalse(doc2["model_applied"])
+        self.assertEqual(doc2["error_kind"], "model_unsupported")
+        self.assertIn("gemini-acp-pro", doc2["error"])
+        with open(trace_unadv, "r", encoding="utf-8") as f:
+            t_unadv = [json.loads(line) for line in f if line.strip()]
+        self.assertFalse(any(m.get("method") == "session/prompt" for m in t_unadv))
+        parsed2 = AgyAcpAdapter().parse(self.run_dir)
+        self.assertEqual(parsed2.vendor_exit_meaning, "run_error")
+        assert parsed2.usage is not None
+        self.assertEqual(parsed2.usage["error_kind"], "model_unsupported")
+
+        # 3. Advertised list does not contain requested model -> fail before prompting
+        trace_unknown = os.path.join(self.tmp, "trace_unknown_model.jsonl")
+        rc3, doc3 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model="nonexistent-model-99",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "happy",
+                "FAKE_ACP_ADVERTISE_MODEL": "1",
+                "FAKE_ACP_TRACE": trace_unknown,
+            }),
+        )
+        self.assertEqual(rc3, 1, doc3)
+        self.assertFalse(doc3["model_applied"])
+        self.assertEqual(doc3["error_kind"], "model_unsupported")
+        self.assertIn("gemini-acp-pro", doc3["error"])
+        with open(trace_unknown, "r", encoding="utf-8") as f:
+            t_unk = [json.loads(line) for line in f if line.strip()]
+        self.assertFalse(any(m.get("method") == "session/prompt" for m in t_unk))
+
+        # 4. Advertised model rejected by session/set_config_option -> model_unsupported before prompting
+        trace_rej = os.path.join(self.tmp, "trace_rej_model.jsonl")
+        rc4, doc4 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model="gemini-acp-pro",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "happy",
+                "FAKE_ACP_ADVERTISE_MODEL": "1",
+                "FAKE_ACP_REJECT_MODEL": "1",
+                "FAKE_ACP_TRACE": trace_rej,
+            }),
+        )
+        self.assertEqual(rc4, 1, doc4)
+        self.assertFalse(doc4["model_applied"])
+        self.assertEqual(doc4["error_kind"], "model_unsupported")
+        with open(trace_rej, "r", encoding="utf-8") as f:
+            t_rej = [json.loads(line) for line in f if line.strip()]
+        self.assertFalse(any(m.get("method") == "session/prompt" for m in t_rej))
+
+        # 5. Agent silently keeps default model in set_config_option result -> model_unsupported before prompting
+        trace_keep = os.path.join(self.tmp, "trace_keep_model.jsonl")
+        rc5, doc5 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model="gemini-acp-pro",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "happy",
+                "FAKE_ACP_ADVERTISE_MODEL": "1",
+                "FAKE_ACP_KEEP_MODEL": "1",
+                "FAKE_ACP_TRACE": trace_keep,
+            }),
+        )
+        self.assertEqual(rc5, 1, doc5)
+        self.assertFalse(doc5["model_applied"])
+        self.assertEqual(doc5["error_kind"], "model_unsupported")
+        with open(trace_keep, "r", encoding="utf-8") as f:
+            t_keep = [json.loads(line) for line in f if line.strip()]
+        self.assertFalse(any(m.get("method") == "session/prompt" for m in t_keep))
+
+        # 6. No model requested when models are not advertised -> succeeds normally
+        rc6, doc6 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            model=None,
+            timeout_s=10.0,
             env=_base_env({"FAKE_ACP_MODE": "happy", "FAKE_ACP_ADVERTISE_MODEL": "0"}),
         )
+        self.assertEqual(rc6, 0, doc6)
+        self.assertEqual(doc6["stop_reason"], "end_turn")
+
+    def test_permission_only_allow_always_over_stdio_denies_fail_closed(self) -> None:
+        # Only allow_always + reject_once -> selects reject-once, never allow-always
+        rc1, doc1 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="try read with allow_always only",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "permission",
+                "FAKE_ACP_PERM_KINDS": "read",
+                "FAKE_ACP_ONLY_ALLOW_ALWAYS": "1",
+            }),
+        )
+        self.assertEqual(rc1, 0, doc1)
+        self.assertEqual(doc1["permission_allowed"], 0)
+        self.assertEqual(doc1["permission_denied"], 1)
+        o1 = json.loads(doc1["final_text"])["outcomes"]
+        self.assertEqual(o1[0]["reply"]["outcome"], {"outcome": "selected", "optionId": "reject-once"})
+
+        # Only allow_always and no reject options -> cancelled
+        rc2, doc2 = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="try read with allow_always only and no reject",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=10.0,
+            env=_base_env({
+                "FAKE_ACP_MODE": "permission",
+                "FAKE_ACP_PERM_KINDS": "read",
+                "FAKE_ACP_ONLY_ALLOW_ALWAYS": "1",
+                "FAKE_ACP_NO_REJECT_OPT": "1",
+            }),
+        )
         self.assertEqual(rc2, 0, doc2)
-        self.assertFalse(doc2["model_applied"])
+        self.assertEqual(doc2["permission_allowed"], 0)
+        self.assertEqual(doc2["permission_denied"], 1)
+        o2 = json.loads(doc2["final_text"])["outcomes"]
+        self.assertEqual(o2[0]["reply"]["outcome"], {"outcome": "cancelled"})
 
     def test_unsupported_client_request_fails_closed(self) -> None:
         rc, doc = acp_client.run_acp_session(
@@ -958,38 +1210,217 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertEqual(parsed.vendor_exit_meaning, "auth_failed")
 
     def test_pipe_close_skipped_while_reader_thread_alive(self) -> None:
-        # P2-7: main thread must NOT close proc.stdout/stderr if reader thread is still alive
-        alive_pipe = mock.MagicMock()
-        dead_pipe = mock.MagicMock()
-        fake_proc = mock.MagicMock()
-        fake_proc.stdin = mock.MagicMock()
-        fake_proc.stdout = alive_pipe
-        fake_proc.stderr = dead_pipe
-        fake_proc.poll.return_value = 0
-        fake_proc.returncode = 0
+        # P2-7: main thread must NOT close proc.stdout/stderr if reader thread is still alive.
+        # Platform-neutral: mocks both POSIX Popen and Win32 job/handle spawn paths.
+        def _run_case(simulate_win_jobs: bool) -> None:
+            alive_pipe = mock.MagicMock()
+            dead_pipe = mock.MagicMock()
+            fake_proc = mock.MagicMock()
+            fake_proc.stdin = mock.MagicMock()
+            fake_proc.stdout = alive_pipe
+            fake_proc.stderr = dead_pipe
+            fake_proc.poll.return_value = 0
+            fake_proc.returncode = 0
+            fake_job = mock.MagicMock()
 
-        fake_stdout_thread = mock.MagicMock()
-        fake_stdout_thread.is_alive.return_value = True
-        fake_stderr_thread = mock.MagicMock()
-        fake_stderr_thread.is_alive.return_value = False
-        threads_iter = iter([fake_stdout_thread, fake_stderr_thread])
+            fake_stdout_thread = mock.MagicMock()
+            fake_stdout_thread.is_alive.return_value = True
+            fake_stderr_thread = mock.MagicMock()
+            fake_stderr_thread.is_alive.return_value = False
+            threads_iter = iter([fake_stdout_thread, fake_stderr_thread])
 
-        with mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc), \
-                mock.patch("mesh.adapters.acp_client.threading.Thread", side_effect=lambda *a, **kw: next(threads_iter)), \
-                mock.patch("mesh.adapters.acp_client._terminate_child"):
-            rc, _ = acp_client.run_acp_session(
-                agent_argv=["fake"],
-                prompt_text="hi",
+            patches = [
+                mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc),
+                mock.patch("mesh.adapters.acp_client.plat_proc.create_ephemeral_job", return_value=fake_job),
+                mock.patch("mesh.adapters.acp_client.plat_proc.spawn_in_job", return_value=fake_proc),
+                mock.patch(
+                    "mesh.adapters.acp_client.threading.Thread",
+                    side_effect=lambda *a, **kw: next(threads_iter),
+                ),
+                mock.patch("mesh.adapters.acp_client._terminate_child"),
+            ]
+            if simulate_win_jobs:
+                patches.extend([
+                    mock.patch.object(acp_client.sys, "platform", "win32"),
+                    mock.patch.object(acp_client, "_can_use_win_jobs", return_value=True),
+                    mock.patch("mesh.adapters.acp_client.plat_perms.fchmod_private"),
+                    mock.patch(
+                        "mesh.adapters.acp_client.open_regular_nofollow",
+                        side_effect=lambda p, fl, mode=0o600, label="": os.open(p, fl, mode),
+                    ),
+                ])
+            with patches[0], patches[1], patches[2], patches[3], patches[4]:
+                if simulate_win_jobs:
+                    with patches[5], patches[6], patches[7], patches[8]:
+                        rc, doc = acp_client.run_acp_session(
+                            agent_argv=["fake"],
+                            prompt_text="hi",
+                            cwd=self.ws,
+                            run_dir=self.run_dir,
+                            profile="readonly",
+                            timeout_s=0.1,
+                            handshake_timeout_s=0.1,
+                            env=_base_env(),
+                        )
+                else:
+                    rc, doc = acp_client.run_acp_session(
+                        agent_argv=["fake"],
+                        prompt_text="hi",
+                        cwd=self.ws,
+                        run_dir=self.run_dir,
+                        profile="readonly",
+                        timeout_s=0.1,
+                        handshake_timeout_s=0.1,
+                        env=_base_env(),
+                    )
+            self.assertEqual(rc, 124, doc)
+            alive_pipe.close.assert_not_called()
+            dead_pipe.close.assert_called_once()
+            if simulate_win_jobs:
+                fake_job.close.assert_called_once()
+
+        _run_case(simulate_win_jobs=False)
+        _run_case(simulate_win_jobs=True)
+
+    def test_emit_stdout_handles_unicode_encode_error(self) -> None:
+        # Non-encodable Unicode on narrow console encodings (e.g. Windows cp1252 / ascii) must not abort run.
+        for encoding in ("cp1252", "ascii"):
+            raw_buf = io.BytesIO()
+            narrow_stdout = io.TextIOWrapper(raw_buf, encoding=encoding, errors="strict", write_through=True)
+            with mock.patch.object(sys, "stdout", narrow_stdout):
+                rc, doc = acp_client.run_acp_session(
+                    agent_argv=_fake_agent_argv(),
+                    prompt_text="unicode",
+                    cwd=self.ws,
+                    run_dir=self.run_dir,
+                    profile="readonly",
+                    timeout_s=10.0,
+                    emit_stdout=True,
+                    env=_base_env({"FAKE_ACP_MODE": "unicode_stream"}),
+                )
+            self.assertEqual(rc, 0, (encoding, doc))
+            self.assertEqual(doc["stop_reason"], "end_turn")
+            self.assertIn("\u2603", doc["final_text"])
+            self.assertIn("\U0001f680", doc["final_text"])
+            emitted = raw_buf.getvalue().decode(encoding)
+            self.assertTrue(emitted.strip())
+            # Every emitted stdout line must remain valid JSONL
+            for line in emitted.splitlines():
+                json.loads(line)
+
+    def test_split_chunk_secrets_redacted_in_events_result_and_parse(self) -> None:
+        exact_tok = "mesh-exact-token-9876543210"
+        with mock.patch.dict(os.environ, {"MESH_TOKEN": exact_tok}, clear=False):
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="split secret",
                 cwd=self.ws,
                 run_dir=self.run_dir,
                 profile="readonly",
-                timeout_s=0.1,
-                handshake_timeout_s=0.1,
-                env=_base_env(),
+                timeout_s=10.0,
+                env=_base_env({
+                    "FAKE_ACP_MODE": "secret_split_chunks",
+                    "FAKE_ACP_SECRET_VAL": exact_tok,
+                }),
             )
-        self.assertEqual(rc, 124)
-        alive_pipe.close.assert_not_called()
-        dead_pipe.close.assert_called_once()
+            self.assertEqual(rc, 0, doc)
+            events_raw = Path(self.run_dir, acp_client.ACP_EVENTS_FILENAME).read_text(encoding="utf-8")
+            result_raw = Path(self.run_dir, acp_client.ACP_RESULT_FILENAME).read_text(encoding="utf-8")
+            parsed = AgyAcpAdapter().parse(self.run_dir)
+
+            for leaked in (
+                "sk-ant-api03-",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                exact_tok,
+                exact_tok[: len(exact_tok) // 2],
+                exact_tok[len(exact_tok) // 2 :],
+                "splitpass_secret_999",
+            ):
+                self.assertNotIn(leaked, doc["final_text"], f"leaked in final_text: {leaked}")
+                self.assertNotIn(leaked, events_raw, f"leaked in acp-events.jsonl: {leaked}")
+                self.assertNotIn(leaked, result_raw, f"leaked in acp-result.json: {leaked}")
+                self.assertNotIn(leaked, parsed.final_text, f"leaked in parsed.final_text: {leaked}")
+
+        # Fallback scan of split chunks in acp-events.jsonl (when acp-result.json is missing)
+        fb_dir = os.path.join(self.tmp, "fb_split_secret")
+        os.makedirs(fb_dir, exist_ok=True)
+        fb_events = os.path.join(fb_dir, acp_client.ACP_EVENTS_FILENAME)
+        with open(fb_events, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "event": "session_update",
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "sk-ant-"}}},
+            }) + "\n")
+            f.write(json.dumps({
+                "event": "session_update",
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"}}},
+            }) + "\n")
+        fb_parsed = AgyAcpAdapter().parse(fb_dir)
+        self.assertNotIn("sk-ant-api03-", fb_parsed.final_text)
+        self.assertIn("[REDACTED]", fb_parsed.final_text)
+
+        # Result file text itself is also redacted by AgyAcpAdapter.parse()
+        res_dir = os.path.join(self.tmp, "raw_result_secret")
+        os.makedirs(res_dir, exist_ok=True)
+        with open(os.path.join(res_dir, acp_client.ACP_RESULT_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({
+                "schema_version": 1,
+                "session_id": "sess_raw_sec",
+                "stop_reason": "end_turn",
+                "final_text": "leaked=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                "error": None,
+            }, f)
+        raw_parsed = AgyAcpAdapter().parse(res_dir)
+        self.assertNotIn("sk-ant-api03-", raw_parsed.final_text)
+        self.assertIn("[REDACTED]", raw_parsed.final_text)
+
+    def test_signal_handler_does_not_call_queue_put_nowait_or_deadlock(self) -> None:
+        # Signal handler must only set a lock-free flag; never call out_queue.put_nowait.
+        captured_handlers: List[Any] = []
+        created_queues: List[Any] = []
+        orig_signal = signal.signal
+        orig_queue_cls = acp_client.queue.Queue
+
+        def spy_signal(sig: int, handler: Any) -> Any:
+            if sig == signal.SIGTERM and callable(handler):
+                captured_handlers.append(handler)
+            return orig_signal(sig, handler)
+
+        class SpyQueue(orig_queue_cls):  # type: ignore[misc]
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                super().__init__(*a, **kw)
+                created_queues.append(self)
+
+            def put_nowait(self, item: Any) -> None:
+                raise AssertionError(f"signal handler must never call put_nowait({item!r})")
+
+        def fire_while_mutex_held() -> None:
+            dl = time.monotonic() + 3.0
+            while time.monotonic() < dl and (not captured_handlers or not created_queues):
+                time.sleep(0.01)
+            if captured_handlers and created_queues:
+                q = created_queues[-1]
+                # Acquire queue.mutex while invoking the signal handler: would deadlock if put_nowait were called
+                with q.mutex:
+                    captured_handlers[-1](signal.SIGTERM, None)
+
+        trigger = threading.Thread(target=fire_while_mutex_held, daemon=True)
+        trigger.start()
+        with mock.patch.object(signal, "signal", side_effect=spy_signal), \
+                mock.patch.object(acp_client.queue, "Queue", SpyQueue):
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="wait for lock-free signal",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=5.0,
+                cancel_grace_s=1.0,
+                env=_base_env({"FAKE_ACP_MODE": "cancel_ack"}),
+            )
+        trigger.join(timeout=2.0)
+        self.assertEqual(rc, 143, doc)
+        self.assertEqual(doc["error_kind"], "terminated")
+        self.assertTrue(captured_handlers)
 
     def test_oversized_output_bounding_chunks_and_line(self) -> None:
         # 1. Many chunks exceed max_text_bytes and max_events_bytes
