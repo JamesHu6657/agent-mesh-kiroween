@@ -1566,8 +1566,9 @@ VENDOR_FAILURE_REASON = "vendor_error"
 #: changed file is parsed again. Entries of runs no longer active are dropped with the git cache.
 _VENDOR_MEANING: Dict[str, Tuple[Any, Optional[str], Optional[str]]] = {}
 _VENDOR_MEANING_MAX = 1024
-#: stderr.log too: devin's failure meaning comes from its stderr ``Error:`` lines.
-_VENDOR_OUTPUTS = ("stdout.log", "stderr.log", os.path.join("vibe-out", "export.json"))
+#: stderr.log too: devin's failure meaning comes from its stderr ``Error:`` lines;
+#: acp-result.json holds agy-acp's final result and error status.
+_VENDOR_OUTPUTS = ("stdout.log", "stderr.log", os.path.join("vibe-out", "export.json"), "acp-result.json")
 
 
 def _output_signature(run_dir: str) -> Tuple[Any, ...]:

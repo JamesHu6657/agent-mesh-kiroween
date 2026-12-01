@@ -58,8 +58,8 @@ class TestAdaptersIntegration(unittest.TestCase):
             adapters = resp["data"]["adapters"]
             ids = [a["id"] for a in adapters]
 
-            # droid, agy, kiro, vibe, codex, claude, devin, hermes, openclaw (+ none)
-            expected_ids = ["droid", "agy", "kiro", "vibe", "codex", "claude", "devin", "hermes", "openclaw", "none"]
+            # droid, agy, kiro, vibe, codex, claude, devin, hermes, openclaw, agy-acp (+ none)
+            expected_ids = ["droid", "agy", "kiro", "vibe", "codex", "claude", "devin", "hermes", "openclaw", "agy-acp", "none"]
             self.assertEqual(ids, expected_ids)
             self.assertNotIn("fake", ids)
 

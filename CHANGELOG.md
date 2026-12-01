@@ -5,6 +5,10 @@ All notable changes to Agent Mesh are documented in this file.
 ## Unreleased — Desktop Simplification (S1 + S3) & Native Windows 10/11 Port
 
 ### Added
+- **Opt-in Antigravity ACP adapter (`agy-acp`, `mesh/adapters/agy_acp.py`, `mesh/adapters/acp_client.py`)**:
+  - Added a stdlib-only ACP JSON-RPC over stdio client runner (`python -m mesh.adapters.acp_client`) with fail-closed `session/request_permission` handling per Mesh profile (`readonly`, `edit` scoped to worktree, `unrestricted`), bounded stdout/events/text/stderr sizes, timeouts, and cross-platform child process-tree termination.
+  - Registered `agy-acp` as an opt-in/advanced vendor adapter (grouped under the desktop UI's advanced adapter section and excluded from automatic default Lead recommendations, leaving the existing `agy` adapter and defaults unchanged).
+  - Added offline fake ACP stdio fixture (`tests/fixtures/fake_acp_agent.py`) and unit tests (`tests/unit/test_adapters_agy_acp.py`).
 - **Desktop auto-start & connection diagnostics (`mesh/desktop/`)**:
   - Automatic single-flight `mesh daemon start` when `$MESH_HOME` is initialized and `meshd` is unreachable (`DAEMON_UNAVAILABLE`), with crash-loop rate limiting (3 attempts per 5 minutes), persistent onboarding (`mesh setup`), draining, user-stopped, and error cards, plus an in-memory diagnostics modal.
   - Explicit stop-daemon suppression tracks the stopped daemon's PID/boot ID so late probes from a shutting-down `meshd` never trigger an unintended restart, and clears `daemon_stopping` once `meshd.lock` is released.

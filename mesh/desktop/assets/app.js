@@ -397,6 +397,7 @@
   const FALLBACK_SUPPORTED_PROFILES = {
     droid: ["readonly", "edit", "dev", "elevated", "unrestricted"],
     agy: ["readonly", "edit", "unrestricted"],
+    "agy-acp": ["readonly", "edit", "unrestricted"],
     kiro: ["readonly", "edit", "unrestricted"],
     vibe: ["readonly", "edit", "dev", "unrestricted"],
     codex: ["readonly", "dev", "unrestricted"],
@@ -419,13 +420,14 @@
   const FALLBACK_HIGH_PROFILE_FLAGS = {
     droid: { elevated: ["--auto", "high"], unrestricted: ["--skip-permissions-unsafe"] },
     agy: { unrestricted: ["--dangerously-skip-permissions"] },
+    "agy-acp": { unrestricted: ["--profile", "unrestricted"] },
     kiro: { unrestricted: ["--trust-all-tools"] },
     vibe: { unrestricted: ["--agent", "auto-approve", "--auto-approve"] },
     codex: { unrestricted: ["--dangerously-bypass-approvals-and-sandbox"] },
     claude: { unrestricted: ["--permission-mode", "bypassPermissions"] },
     devin: { unrestricted: ["--permission-mode", "dangerous"] }
   };
-  const UNAVAILABLE_ADAPTER_IDS = new Set(["devin", "hermes", "openclaw"]);
+  const UNAVAILABLE_ADAPTER_IDS = new Set(["devin", "hermes", "openclaw", "agy-acp"]);
   const LEAD_WAIT_NOTICE_TIMEOUT_S = 25;
 
   const STATE = {
@@ -1341,6 +1343,7 @@
     droid: "#c9313d",
     codex: "#1e7e4f",
     agy: "#2563eb",
+    "agy-acp": "#2563eb",
     kiro: "#b45309",
     devin: "#0f766e",
     vibe: "#7e22ce",

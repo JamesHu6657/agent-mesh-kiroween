@@ -99,7 +99,7 @@ canonical order `readonly`, `edit`, `dev`, `elevated`, `unrestricted`) and expos
 |---|---|---|
 | `droid`, `none`, `fake` | `readonly`, `edit`, `dev`, `elevated`, `unrestricted` | `edit` |
 | `vibe` | `readonly`, `edit`, `dev`, `unrestricted` | `edit` |
-| `agy`, `kiro`, `claude` | `readonly`, `edit`, `unrestricted` | `edit` |
+| `agy`, `agy-acp`, `kiro`, `claude` | `readonly`, `edit`, `unrestricted` | `edit` |
 | `codex` | `readonly`, `dev`, `unrestricted` | `dev` (`--sandbox workspace-write`) |
 | `devin` | `unrestricted` | `edit` (never auto-defaults to `unrestricted`; on M5 launch hold) |
 | `hermes`, `openclaw` | *(none — stub)* | `edit` |
@@ -369,6 +369,33 @@ profile, except devin, which runs `unrestricted` (see the smoke tier section abo
 are not part of the default offline suite. The [usage guide](usage.md#10-vendor-evidence-probe-smoke-and-launch)
 describes the environment switches, staged first run and coordinator-only promotion.
 Committed evidence/fixtures must not be edited in place.
+
+## Antigravity ACP adapter (`agy-acp`, opt-in/advanced)
+
+`agy-acp` is an opt-in/advanced vendor adapter that runs `agy acp` through Agent Mesh's
+stdlib-only ACP JSON-RPC stdio client (`python -m mesh.adapters.acp_client`), leaving the
+existing `agy` (`agy --print`) adapter unchanged.
+
+- **Protocol lifecycle**: spawns `[binary, "acp"]` (default `agy`, overridable via
+  `options.binary`, `shell=False`, no network calls), sends `initialize`
+  (`protocolVersion: 1`, `fs.readTextFile: false`, `fs.writeTextFile: false`,
+  `terminal: false`), `session/new` (`cwd` = task worktree, `mcpServers: []`), and
+  `session/prompt` using `--prompt-file`.
+- **Outputs**: streams redacted `session/update` notifications and permission decisions to
+  `<run_dir>/acp-events.jsonl` and atomically writes `<run_dir>/acp-result.json` with
+  bounded line, text, event log, and stderr sizes plus timeout/signal process-tree cleanup.
+- **Permission profiles (fail closed)**:
+  - `readonly`: allows `read`/`search`/`think`; denies writes, execution, and unknown tool kinds.
+  - `edit`: allows `read`/`search`/`think`, plus `edit` tool calls that declare at least one target path via ACP structured fields (`toolCall.locations[].path` or `content[]` items of type `diff` `.path`) where every path is absolute or worktree-relative, contains no `..` traversal segments, resolves (including symlinks) inside the worktree, and has no path-like key in `rawInput` whose value is outside those structured paths; denies `move`, `delete`, `execute`, `fetch`, `other`, and unknown kinds.
+  - `unrestricted`: allows known ACP tool kinds; still fails closed on unknown or missing kinds.
+  - `dev` and `elevated` raise `ProfileUnsupported`.
+- **Model & effort**: `reasoning_effort` is marked unsupported (`EffortUnsupported`). A
+  requested `--model` is applied only via `session/set_config_option` when advertised by
+  `session/new`'s `configOptions` (no guessed CLI flags).
+- **UI & probe**: grouped in the desktop UI's opt-in advanced adapter group alongside
+  `devin`, `hermes`, and `openclaw`, and excluded from automatic default Lead selection.
+  `probe()` runs only `--version` and `--help` (checking for the `acp` subcommand) and
+  honors `tests/shims/` tripwires.
 
 ## Inbox agents and the test double
 
