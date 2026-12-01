@@ -87,7 +87,6 @@ _BEGIN_RE = re.compile(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----")
 _END_RE = re.compile(r"-----END [A-Z ]{0,64}PRIVATE KEY-----")
 _CAND_MARKER_RE = re.compile(r"\[REDACTED(?::([^\r\n\]]{1,256}))?\]")  # bounded: r4 P1-4
 _RUN_TOKEN_LABEL_RE = re.compile(r"run_token:[A-Za-z0-9_-]+\Z")
-_MARKER_TRAIL_PUNCT = frozenset('"\'`,;)]}')
 _MARKER_WS_ESC_RE = re.compile(
     r"(?:\\+[bfnrt]|\\+u(?:00(?:[01][0-9a-fA-F]|20|85|[aA]0)|202[89]))"
 )
@@ -275,15 +274,6 @@ class _KeyScan:
         self.s = "" if final else s[max(keep, pos):]
 
 
-def _every(rx: "re.Pattern[str]", text: str, pos: int):
-    """Every match of ``rx`` at every start position (overlapping): a match nested in
-    another's value is still found, so the union covers both."""
-    m = rx.search(text, pos)
-    while m is not None:
-        yield m
-        m = rx.search(text, m.start() + 1)
-
-
 _WS_RESUME_BACK = 32  # > longest keyword/header (`proxy-authorization:apikey`) plus `[:=]`
 
 
@@ -328,10 +318,6 @@ def _apply_merged(text: str, merged: List[Span]) -> str:
         pos = b
     parts.append(text[pos:])
     return "".join(parts)
-
-
-def _apply(text: str, spans: List[Span]) -> str:
-    return _apply_merged(text, _merge(spans, len(text)))
 
 
 def _merge_ws(text: str, spans: List[Span], ws_starts: List[int]) -> List[Span]:
@@ -953,10 +939,6 @@ class _LineRedactor:
                 self.armed = "over"
             return UNBROKEN + tail
         return out + tail
-
-    def _valid_label(self, label: Optional[str]) -> bool:
-        """True for unlabelled markers, configured exact labels, or standard run_token labels."""
-        return _is_valid_label_for(label, self.allowed_labels)
 
     def _valid_marker(self, text: str) -> bool:
         """``text`` is a whole redaction marker this redactor could have written (a forged

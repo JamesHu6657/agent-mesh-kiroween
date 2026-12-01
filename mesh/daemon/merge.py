@@ -2170,7 +2170,7 @@ def _abort_and_verify(
 
     integ_real = os.path.realpath(integ) if os.path.isdir(integ) else None
     gitlinks = _gitlink_paths(integ, refs=("HEAD", pre_head), include_index=True)
-    cleanable_gl, exempt_gl = _cleanable_and_exempt_gitlinks(integ, gitlinks, pre_empty_dirs)
+    _cleanable_gl, exempt_gl = _cleanable_and_exempt_gitlinks(integ, gitlinks, pre_empty_dirs)
     skip_reals = _gitlink_skip_paths_real(integ, exempt_gl)
     if pre_untracked is not None and integ_real:
         make_owned_dirs_writable(

@@ -27,10 +27,9 @@ from mesh.adapters.base import (
     validate_adapter_options,
     validate_run_request_tokens,
 )
-from mesh.core.policy import AGY_EFFORT_SUFFIXES, check_agy_model_effort_conflict
+from mesh.core.policy import check_agy_model_effort_conflict
 
 
-EFFORT_SUFFIXES = AGY_EFFORT_SUFFIXES
 AGY_ERROR_MARKER = "AGY_ERROR:"
 # Token counters of agy 1.5.3 result.usage and step_update.usage
 _USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")

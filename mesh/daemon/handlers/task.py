@@ -605,7 +605,7 @@ def _require_task_approval(
     eff_need_perm = raw_need_perm
 
     if eff_need_retry:
-        pgm, pmode = _project_gate_modes(conn, project_id)
+        _, pmode = _project_gate_modes(conn, project_id)
         if pmode == "auto":
             eff_need_retry = False
             auto_retry_allowed = True

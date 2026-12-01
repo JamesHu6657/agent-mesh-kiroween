@@ -1304,7 +1304,6 @@ def _spawn_run(conn, home, task, agent, adapter, adapter_id, profile, model, eff
     now = now_iso_utc()
     now_ts = time.time()
     tmode = _testing_mode() if testing_mode is None else bool(testing_mode)
-    lease_ttl_s = get_lease_ttl_s(conn, testing_mode=tmode)
     timeout_s = task["timeout_s"] or get_run_timeout_s(conn)
     deadline_at = now_iso_utc(now_ts + timeout_s)
     token_expires_at = now_iso_utc(now_ts + timeout_s + RUN_TOKEN_EXPIRY_GRACE_S)
@@ -2036,7 +2035,6 @@ def _scan_group_win(pgid: int) -> ScanResult:
             run_id, wst, home = meta
 
     job_pids: Set[int] = set()
-    job_live = False
     if run_id is not None:
         try:
             job, should_close = resolve_run_job(run_id, home=home, terminate=False)
@@ -2047,7 +2045,6 @@ def _scan_group_win(pgid: int) -> ScanResult:
             try:
                 try:
                     job_pids = {int(p) for p in plat_proc.query_job_pids(job) if int(p) > 0}
-                    job_live = True
                 except OSError:
                     found.uncertain = True
             finally:
