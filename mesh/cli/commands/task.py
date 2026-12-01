@@ -7,7 +7,8 @@ import os
 from typing import Any, Dict, Optional
 from mesh.client import MeshClient
 import mesh.constants as c
-from mesh.errors import MeshError, NotImplementedInM1Error
+from mesh.cli.commands import _require_wait_timeout
+from mesh.errors import MeshError
 from mesh.cli.render import align_rows, fit
 
 
@@ -332,21 +333,7 @@ def register_task_commands(subparsers: argparse._SubParsersAction, parent_parser
 
 
 def handle_task_wait(args: argparse.Namespace) -> Dict[str, Any]:
-    if getattr(args, "dry_run", False):
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--dry-run is not supported on 'task wait'",
-            details={"param": "dry_run"},
-        )
-    timeout_val = getattr(args, "timeout", None)
-    if not timeout_val:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--timeout is required for task wait",
-            details={"param": "timeout"},
-        )
+    timeout_val = _require_wait_timeout(args, "task wait")
     client = MeshClient(home=args.home)
     payload = {
         "task_id": args.task_id,
@@ -1101,7 +1088,3 @@ def handle_task_reject(args: argparse.Namespace) -> Dict[str, Any]:
     }
     resp = client.execute_cmd(args, "task.reject", payload)
     return resp.get("data", {})
-
-
-def handle_task(verb: str, milestone: str) -> Dict[str, Any]:
-    raise NotImplementedInM1Error(verb, milestone)

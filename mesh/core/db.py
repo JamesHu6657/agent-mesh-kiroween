@@ -5,9 +5,8 @@ import os
 import pathlib
 import sqlite3
 import sys
-from typing import Generator, List, Optional
+from typing import Generator, Optional
 
-import mesh.constants as c
 from mesh.errors import DbIntegrityError, SchemaTooNewError
 from mesh.core.paths import resolve_path
 from mesh.core.schema import CURRENT_SCHEMA_VERSION, MIGRATIONS

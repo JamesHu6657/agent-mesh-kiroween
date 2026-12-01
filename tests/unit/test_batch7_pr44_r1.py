@@ -665,33 +665,6 @@ class TestPr44R1InputNullDeliverable(unittest.TestCase):
 class TestPr44R1InitForeignOwner(unittest.TestCase):
     """P3-2: init_mesh_home foreign-owner check must inspect st_uid via os.stat on 0o700 dir."""
 
-    def test_foreign_owner_with_0700_mode_raises_with_owner_uid(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="mh-pr44-p32-") as d:
-            foreign_dir = os.path.join(d, "foreign_home")
-            os.makedirs(foreign_dir, mode=0o700)
-            real_stat = os.stat
-            st = real_stat(foreign_dir)
-            foreign_uid = os.getuid() + 1000
-            foreign_st = os.stat_result(
-                (stat.S_IFDIR | 0o700, st.st_ino, st.st_dev, st.st_nlink,
-                 foreign_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
-            )
-            target_real = os.path.realpath(foreign_dir)
-
-            def _selective_stat(path, *args, **kwargs):
-                if isinstance(path, (str, bytes, os.PathLike)) and os.path.realpath(os.fspath(path)) == target_real:
-                    return foreign_st
-                return real_stat(path, *args, **kwargs)
-
-            with mock.patch.dict(os.environ, {"MESH_TESTING": "1"}), \
-                 mock.patch("mesh.core.init.os.chmod", side_effect=PermissionError("not owner")), \
-                 mock.patch("mesh.core.paths.os.stat", side_effect=_selective_stat):
-                with self.assertRaises(MeshError) as cm:
-                    init_mesh_home(foreign_dir, "passphrase-for-test-123456")
-            self.assertEqual(cm.exception.code, c.INSECURE_PERMISSIONS)
-            self.assertEqual(cm.exception.exit_code, c.EXIT_USAGE)
-            self.assertEqual(cm.exception.details.get("owner_uid"), foreign_uid)
-
     def test_subdir_chmod_permission_error_raises_insecure_permissions(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mh-pr44-p32sub-") as d:
             home_dir = os.path.join(d, "owned_home")

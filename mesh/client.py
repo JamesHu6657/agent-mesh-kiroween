@@ -1,15 +1,14 @@
 """Unix-socket client for Agent Mesh (thin client)."""
 
-import getpass
+import contextlib
 import json
 import os
 import socket
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional
 
 import mesh.constants as c
 from mesh.errors import MeshError
-from mesh.core.paths import check_token_file_secure
 from mesh.platform import ipc
 from mesh.platform.paths import is_fs_root, norm_cmp
 
@@ -99,24 +98,21 @@ class MeshClient:
                 message=f"Daemon unavailable at {self.socket_path}: {exc}. Hint: mesh daemon start",
             ) from exc
 
-    def send_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Send a JSON request and read a JSON response from meshd."""
-        sock = self._connect_socket(self.timeout)
+    @contextlib.contextmanager
+    def _request_stream(
+        self,
+        payload: Dict[str, Any],
+        timeout: Optional[float],
+        *,
+        decode_is_comm_error: bool = False,
+    ) -> Iterator[Any]:
+        sock = self._connect_socket(timeout)
         f = None
         try:
             req_data = (json.dumps(payload) + "\n").encode("utf-8")
             sock.sendall(req_data)
-
-            # Read response line
             f = sock.makefile("r", encoding="utf-8")
-            line = f.readline()
-            if not line:
-                raise MeshError(
-                    code=c.DAEMON_UNAVAILABLE,
-                    exit_code=c.EXIT_DAEMON_UNAVAILABLE,
-                    message="Connection closed by daemon without response",
-                )
-            return json.loads(line)
+            yield f
         except socket.timeout as exc:
             raise MeshError(
                 code=c.DAEMON_UNAVAILABLE,
@@ -129,11 +125,16 @@ class MeshClient:
                 exit_code=c.EXIT_DAEMON_UNAVAILABLE,
                 message=f"Daemon communication error at {self.socket_path}: {exc}",
             ) from exc
-        except (ValueError, UnicodeDecodeError) as exc:
+        except UnicodeDecodeError as exc:
+            msg = (
+                f"Daemon communication error at {self.socket_path}: {exc}"
+                if decode_is_comm_error
+                else f"Invalid response from daemon at {self.socket_path}: {exc}"
+            )
             raise MeshError(
                 code=c.DAEMON_UNAVAILABLE,
                 exit_code=c.EXIT_DAEMON_UNAVAILABLE,
-                message=f"Invalid response from daemon at {self.socket_path}: {exc}",
+                message=msg,
             ) from exc
         finally:
             if f is not None:
@@ -142,6 +143,25 @@ class MeshClient:
                 except OSError:
                     pass
             sock.close()
+
+    def send_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a JSON request and read a JSON response from meshd."""
+        try:
+            with self._request_stream(payload, self.timeout) as f:
+                line = f.readline()
+                if not line:
+                    raise MeshError(
+                        code=c.DAEMON_UNAVAILABLE,
+                        exit_code=c.EXIT_DAEMON_UNAVAILABLE,
+                        message="Connection closed by daemon without response",
+                    )
+                return json.loads(line)
+        except ValueError as exc:
+            raise MeshError(
+                code=c.DAEMON_UNAVAILABLE,
+                exit_code=c.EXIT_DAEMON_UNAVAILABLE,
+                message=f"Invalid response from daemon at {self.socket_path}: {exc}",
+            ) from exc
 
     def resolve_auth(self, args: Any) -> Dict[str, Any]:
         """Gather auth credential from CLI arguments or environment per plan §7.1."""
@@ -200,23 +220,21 @@ class MeshClient:
 
         return {"type": "none"}
 
-    def execute_cmd(
+    def _build_cmd_payload(
         self,
         args: Any,
         cmd: str,
-        cmd_args: Optional[Dict[str, Any]] = None,
-        auth_override: Optional[Dict[str, Any]] = None,
+        cmd_args: Optional[Dict[str, Any]],
+        auth_override: Optional[Dict[str, Any]],
+        *,
+        include_extra: bool,
     ) -> Dict[str, Any]:
-        """Execute command via daemon and return response envelope dict."""
         if cmd_args is None:
             cmd_args = {}
-
         auth = auth_override if auth_override is not None else self.resolve_auth(args)
-        req_id = getattr(args, "request_id", None)
-
-        payload = {
+        payload: Dict[str, Any] = {
             "v": 1,
-            "request_id": req_id,
+            "request_id": getattr(args, "request_id", None),
             "cmd": cmd,
             "auth": auth,
             "args": cmd_args,
@@ -229,13 +247,24 @@ class MeshClient:
             payload["relayed"] = True
             payload["user_statement"] = getattr(args, "user_statement", None)
             payload["evidence_ref"] = getattr(args, "evidence_ref", None)
-        if getattr(args, "if_version", None) is not None:
-            payload["if_version"] = getattr(args, "if_version")
-        if getattr(args, "_replay_only", False):
-            payload["replay_only"] = True
+        if include_extra:
+            if getattr(args, "if_version", None) is not None:
+                payload["if_version"] = getattr(args, "if_version")
+            if getattr(args, "_replay_only", False):
+                payload["replay_only"] = True
+        return payload
 
+    def _resolve_cmd_timeout(
+        self,
+        args: Any,
+        cmd: str,
+        cmd_args: Dict[str, Any],
+        *,
+        default_timeout: Optional[float],
+        skip_task_create: bool = False,
+    ) -> Optional[float]:
         has_cmd_timeout = isinstance(cmd_args, dict) and cmd_args.get("timeout") is not None
-        if cmd == "task.create":
+        if skip_task_create and cmd == "task.create":
             timeout_val = None
         else:
             timeout_val = cmd_args["timeout"] if has_cmd_timeout else getattr(args, "timeout", None)
@@ -251,18 +280,31 @@ class MeshClient:
                     details={"param": "timeout", "value": timeout_val},
                 ) from exc
             if cmd.endswith(".wait") or cmd == "event.tail":
-                self.timeout = float(dur) + 15.0
-            else:
-                if dur <= 0:
-                    raise MeshError(
-                        code=c.INVALID_ARGUMENT,
-                        exit_code=c.EXIT_USAGE,
-                        message=f"--timeout must be positive for client requests, got '{timeout_val}'",
-                        details={"param": "timeout", "value": timeout_val},
-                    )
-                self.timeout = float(dur)
-        elif cmd == "event.tail":
-            self.timeout = None
+                return float(dur) + 15.0
+            if dur <= 0:
+                raise MeshError(
+                    code=c.INVALID_ARGUMENT,
+                    exit_code=c.EXIT_USAGE,
+                    message=f"--timeout must be positive for client requests, got '{timeout_val}'",
+                    details={"param": "timeout", "value": timeout_val},
+                )
+            return float(dur)
+        if cmd == "event.tail":
+            return None
+        return default_timeout
+
+    def execute_cmd(
+        self,
+        args: Any,
+        cmd: str,
+        cmd_args: Optional[Dict[str, Any]] = None,
+        auth_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute command via daemon and return response envelope dict."""
+        payload = self._build_cmd_payload(args, cmd, cmd_args, auth_override, include_extra=True)
+        self.timeout = self._resolve_cmd_timeout(
+            args, cmd, payload["args"], default_timeout=self.timeout, skip_task_create=True
+        )
 
         resp = self.send_request(payload)
         if not resp.get("ok", False):
@@ -290,61 +332,12 @@ class MeshClient:
         auth_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Stream NDJSON response lines from meshd."""
-        if cmd_args is None:
-            cmd_args = {}
+        payload = self._build_cmd_payload(args, cmd, cmd_args, auth_override, include_extra=False)
+        sock_timeout = self._resolve_cmd_timeout(
+            args, cmd, payload["args"], default_timeout=self.timeout
+        )
 
-        auth = auth_override if auth_override is not None else self.resolve_auth(args)
-        req_id = getattr(args, "request_id", None)
-
-        payload = {
-            "v": 1,
-            "request_id": req_id,
-            "cmd": cmd,
-            "auth": auth,
-            "args": cmd_args,
-            "idempotency_key": getattr(args, "idempotency_key", None),
-            "dry_run": bool(getattr(args, "dry_run", False)),
-        }
-        if getattr(args, "approval", None):
-            payload["approval"] = getattr(args, "approval")
-        if getattr(args, "relayed", False):
-            payload["relayed"] = True
-            payload["user_statement"] = getattr(args, "user_statement", None)
-            payload["evidence_ref"] = getattr(args, "evidence_ref", None)
-
-        has_cmd_timeout = isinstance(cmd_args, dict) and cmd_args.get("timeout") is not None
-        timeout_val = cmd_args["timeout"] if has_cmd_timeout else getattr(args, "timeout", None)
-        sock_timeout = None if cmd == "event.tail" else self.timeout
-        if timeout_val is not None:
-            try:
-                from mesh.core.clock import parse_duration
-                dur = parse_duration(timeout_val)
-            except (ValueError, TypeError) as exc:
-                raise MeshError(
-                    code=c.INVALID_ARGUMENT,
-                    exit_code=c.EXIT_USAGE,
-                    message=f"Invalid --timeout value '{timeout_val}': {exc}",
-                    details={"param": "timeout", "value": timeout_val},
-                ) from exc
-            if cmd.endswith(".wait") or cmd == "event.tail":
-                sock_timeout = float(dur) + 15.0
-            else:
-                if dur <= 0:
-                    raise MeshError(
-                        code=c.INVALID_ARGUMENT,
-                        exit_code=c.EXIT_USAGE,
-                        message=f"--timeout must be positive for client requests, got '{timeout_val}'",
-                        details={"param": "timeout", "value": timeout_val},
-                    )
-                sock_timeout = float(dur)
-
-        sock = self._connect_socket(sock_timeout)
-        f = None
-        try:
-            req_data = (json.dumps(payload) + "\n").encode("utf-8")
-            sock.sendall(req_data)
-
-            f = sock.makefile("r", encoding="utf-8")
+        with self._request_stream(payload, sock_timeout, decode_is_comm_error=True) as f:
             # Blind review P3: a live tail can run for days; count events, never keep them.
             count = 0
             for line in f:
@@ -370,22 +363,3 @@ class MeshClient:
                 sys.stdout.flush()
 
             return {"count": count}
-        except socket.timeout as exc:
-            raise MeshError(
-                code=c.DAEMON_UNAVAILABLE,
-                exit_code=c.EXIT_DAEMON_UNAVAILABLE,
-                message=f"Daemon response timeout at {self.socket_path}: {exc}",
-            ) from exc
-        except (OSError, UnicodeDecodeError) as exc:
-            raise MeshError(
-                code=c.DAEMON_UNAVAILABLE,
-                exit_code=c.EXIT_DAEMON_UNAVAILABLE,
-                message=f"Daemon communication error at {self.socket_path}: {exc}",
-            ) from exc
-        finally:
-            if f is not None:
-                try:
-                    f.close()
-                except OSError:
-                    pass
-            sock.close()

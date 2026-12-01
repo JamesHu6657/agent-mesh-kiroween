@@ -55,9 +55,6 @@ def compute_plan_hash(title: str, summary: str, steps: List[Dict[str, Any]]) -> 
     return "sha256:" + hash_canonical(doc)
 
 
-_compute_plan_hash = compute_plan_hash
-
-
 def _topo_sort_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Validate DAG acyclicity and return steps in deterministic topological order."""
     by_key = {s["key"]: s for s in steps}

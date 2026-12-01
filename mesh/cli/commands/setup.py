@@ -18,7 +18,6 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import mesh
 import mesh.constants as c
 from mesh.core.paths import get_install_root, is_site_packages_dir
 from mesh.errors import MeshError

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import mesh.constants as c
 from mesh.errors import MeshError
 from mesh.core.paths import resolve_home
-from mesh.cli.help import TOP_HELP_EPILOG, HELP_TOPICS, get_topic_help
+from mesh.cli.help import TOP_HELP_EPILOG
 
 from mesh.cli.commands.top import register_top_commands
 from mesh.cli.commands.daemon import register_daemon_commands

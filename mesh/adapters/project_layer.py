@@ -24,7 +24,7 @@ it is text the model reads, not a process the CLI starts.
 """
 
 import os
-from typing import Iterable, List, Optional
+from typing import Iterable, List
 
 from mesh.adapters.base import AdapterUnsupported, RunRequest
 

@@ -253,14 +253,13 @@ def read_rework_feedback(conn: Any, task_id: str) -> Optional[Dict[str, str]]:
     # Full review: no rejection, or one superseded by a later acceptance -> no rework.
     if row is None or row["type"] != "task.rejected":
         return None
-    if row:
-        reason = row["reason"] or ""
-        if not reason and row["payload_json"]:
-            try:
-                payload = json.loads(row["payload_json"])
-                reason = payload.get("reason") or ""
-            except (ValueError, TypeError):
-                reason = ""
+    reason = row["reason"] or ""
+    if not reason and row["payload_json"]:
+        try:
+            payload = json.loads(row["payload_json"])
+            reason = payload.get("reason") or ""
+        except (ValueError, TypeError):
+            reason = ""
 
     cur_t = conn.execute("SELECT deliverable_json FROM tasks WHERE id = ?;", (task_id,))
     trow = cur_t.fetchone()

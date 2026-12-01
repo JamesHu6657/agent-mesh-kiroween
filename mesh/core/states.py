@@ -9,7 +9,7 @@ Defines valid states, allowed transitions, and transition guards for:
 - Outbox messages (§6.6)
 """
 
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import List, NamedTuple, Optional, Set, Tuple
 from mesh import constants as c
 from mesh.errors import MeshError
 
@@ -100,11 +100,6 @@ TASK_STATES: List[str] = [
     TASK_STATE_ESCALATED,
     TASK_STATE_CANCELLED,
 ]
-
-TASK_TERMINAL_STATES: Set[str] = {
-    TASK_STATE_MERGED,
-    TASK_STATE_CANCELLED,
-}
 
 
 def is_task_terminal(status: str, kind: str = "code") -> bool:

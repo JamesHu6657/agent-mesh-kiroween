@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict
 
 import mesh.constants as c
+from mesh.cli.commands import _refuse_dry_run
 from mesh.errors import MeshError
 from mesh.client import MeshClient
 from mesh.core.paths import clear_autostart_hold, get_install_root, write_autostart_hold
@@ -74,17 +75,6 @@ def _meshd_lock_held(home: str) -> bool:
 
     path = os.path.join(home, "run", "meshd.lock")
     return locks.is_exclusive_lock_held(path)
-
-
-def _refuse_dry_run(args: argparse.Namespace, what: str) -> None:
-    """Linear full review C1: local commands that write cannot simulate; refuse rather
-    than perform the change under --dry-run."""
-    if getattr(args, "dry_run", False):
-        import mesh.constants as _c
-        from mesh.errors import MeshError as _ME
-        raise _ME(_c.INVALID_ARGUMENT, exit_code=_c.EXIT_USAGE,
-                  message=f"{what} does not support --dry-run (it would change local state); run it without --dry-run",
-                  details={"param": "dry_run"})
 
 
 def handle_daemon_start(args: argparse.Namespace) -> Dict[str, Any]:

@@ -448,13 +448,6 @@ body.window-maximized .resize-handle {
   border-radius: 8px;
 }
 
-.avatar-inspector {
-  width: 44px;
-  height: 44px;
-  font-size: 15px;
-  border-radius: 12px;
-}
-
 .avatar-wizard {
   width: 44px;
   height: 44px;
@@ -469,15 +462,6 @@ body.window-maximized .resize-handle {
   bottom: -2px;
   width: 10px;
   height: 10px;
-  border: 2px solid var(--bg-sidebar);
-}
-
-.avatar-inspector-dot {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 11px;
-  height: 11px;
   border: 2px solid var(--bg-sidebar);
 }
 
@@ -1451,6 +1435,7 @@ textarea.compact-textarea {
 
 .plan-step-row {
   display: flex;
+  flex-direction: column;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
@@ -1465,6 +1450,7 @@ textarea.compact-textarea {
   align-items: flex-start;
   gap: 9px;
   min-width: 0;
+  width: 100%;
 }
 
 .plan-step-num {
@@ -1487,6 +1473,7 @@ textarea.compact-textarea {
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+  flex: 1;
 }
 
 .plan-step-title {
@@ -1693,16 +1680,6 @@ textarea.compact-textarea {
   color: var(--text-primary);
 }
 
-.gate-code-badge {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background-color: var(--bg-card-muted);
-  border: 1px solid var(--border-default);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
 .gate-card-body {
   padding: 10px 15px;
   display: flex;
@@ -1789,17 +1766,6 @@ textarea.compact-textarea {
 }
 
 /* Lead Typing Indicator */
-.typing-indicator-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: var(--radius-bubble);
-  background-color: var(--bg-card);
-  border: 1px solid var(--border-hairline);
-  width: fit-content;
-}
-
 .typing-dots {
   display: inline-flex;
   align-items: center;
@@ -1811,11 +1777,6 @@ textarea.compact-textarea {
   height: 6px;
   border-radius: var(--radius-pill);
   background-color: var(--accent-bg);
-}
-
-.typing-text {
-  font-size: 13px;
-  color: var(--text-secondary);
 }
 
 /* Lead Turn & Queued / Inbox Wait Status Card */
@@ -2165,8 +2126,7 @@ textarea.compact-textarea {
   white-space: nowrap;
 }
 
-.inspector-id-status,
-.inspector-id-dur {
+.inspector-id-status {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -3992,18 +3952,6 @@ button.param-row:hover {
 }
 
 /* Plan Step Spec & Metadata (P1: show full signed plan_hash payload) */
-.plan-step-row {
-  flex-direction: column;
-}
-
-.plan-step-left {
-  width: 100%;
-}
-
-.plan-step-info {
-  flex: 1;
-}
-
 .plan-step-spec-details {
   margin-top: 6px;
   border-radius: var(--radius-sm);

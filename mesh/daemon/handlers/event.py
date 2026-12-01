@@ -2,17 +2,97 @@
 
 import asyncio
 import json
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
 import mesh.constants as c
 from mesh.core.authz import check_authz, get_agent_capabilities, lead_run_token_scope
-from mesh.core.clock import parse_duration
 from mesh.core.policy import MAX_INT64
 from mesh.core.redact import redact, redact_value
-from mesh.daemon.handlers.base import HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import HandlerContext, HandlerResult, parse_wait_timeout
 from mesh.errors import MeshError
+
+
+_EVENT_SELECT = """
+    SELECT seq, id, ts, type, project_id, task_id, run_id, approval_id,
+           actor_id, actor_kind, via, relayed_by, credential_id,
+           from_state, to_state, reason, payload_json, request_id,
+           prev_hash, hash, user_mac
+    FROM events
+    WHERE 1=1
+"""
+
+
+def _query_events(
+    conn: Any,
+    *,
+    project_id: Optional[str],
+    task_id: Optional[str],
+    event_type: Optional[str],
+    since_seq: Optional[int],
+    apply_own_filter: bool,
+    agent_id: Any,
+    limit: int,
+) -> List[Any]:
+    query = _EVENT_SELECT
+    params: List[Any] = []
+    if since_seq is not None:
+        query += " AND seq > ?"
+        params.append(int(since_seq))
+    if project_id:
+        query += " AND project_id = ?"
+        params.append(project_id)
+    if task_id:
+        query += " AND task_id = ?"
+        params.append(task_id)
+    if event_type:
+        query += " AND type = ?"
+        params.append(event_type)
+    if apply_own_filter:
+        query += """ AND (
+            actor_id = ?
+            OR task_id IN (SELECT id FROM tasks WHERE assignee_agent_id = ?)
+            OR project_id IN (
+                SELECT project_id FROM lead_assignments WHERE agent_id = ?
+                UNION
+                SELECT id FROM projects WHERE origin_principal_id = ?
+            )
+        )"""
+        params.extend([agent_id, agent_id, agent_id, agent_id])
+    query += " ORDER BY seq ASC LIMIT ?;"
+    params.append(limit)
+    return conn.execute(query, params).fetchall()
+
+
+def _format_event_row(r: Any) -> Dict[str, Any]:
+    payload = {}
+    try:
+        payload = json.loads(r["payload_json"])
+    except Exception:
+        pass
+    return {
+        "seq": r["seq"],
+        "id": r["id"],
+        "ts": r["ts"],
+        "type": r["type"],
+        "project_id": r["project_id"],
+        "task_id": r["task_id"],
+        "run_id": r["run_id"],
+        "approval_id": r["approval_id"],
+        "actor_id": r["actor_id"],
+        "actor_kind": r["actor_kind"],
+        "via": r["via"],
+        "relayed_by": r["relayed_by"],
+        "credential_id": r["credential_id"],
+        "from_state": r["from_state"],
+        "to_state": r["to_state"],
+        "reason": redact(r["reason"]) if isinstance(r["reason"], str) else r["reason"],
+        "payload": redact_value(payload),
+        "request_id": redact(r["request_id"]) if isinstance(r["request_id"], str) else r["request_id"],
+        "prev_hash": r["prev_hash"],
+        "hash": r["hash"],
+        "user_mac": r["user_mac"],
+    }
 
 
 def handle_event_list(ctx: HandlerContext) -> HandlerResult:
@@ -58,26 +138,7 @@ async def handle_event_tail_live(server: Any, ctx: HandlerContext, reader: Any, 
     task_id = _str_arg(ctx.args.get("task"), "task")
     event_type = _str_arg(ctx.args.get("type"), "type")
     since_seq = ctx.args.get("since")
-    timeout_val = ctx.args.get("timeout")
-
-    timeout_s = None
-    if timeout_val is not None:
-        try:
-            timeout_s = parse_duration(timeout_val)
-        except ValueError:
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message=f"Invalid duration format: '{timeout_val}'",
-                details={"param": "timeout"},
-            )
-        if timeout_s <= 0:
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message="Timeout must be greater than zero",
-                details={"param": "timeout"},
-            )
+    timeout_s = parse_wait_timeout(ctx, required=False)
 
     check_authz(ctx.conn, "event.tail", ctx.principal, ctx.actor_kind, ctx.via, project_id=project_id, task_id=task_id)
 
@@ -97,17 +158,6 @@ async def handle_event_tail_live(server: Any, ctx: HandlerContext, reader: Any, 
     if scope_project is not None:
         project_id = scope_project
 
-    caps = ctx.principal.get("capabilities", [])
-    if not caps and ctx.principal.get("id"):
-        caps = get_agent_capabilities(ctx.conn, ctx.principal["id"])
-
-    apply_own_filter = (
-        scope_project is None
-        and ctx.actor_kind != "user"
-        and "relay" not in caps
-        and not project_id
-        and not task_id
-    )
     agent_id = ctx.principal.get("id")
 
     server.active_streams = getattr(server, "active_streams", 0) + 1
@@ -129,75 +179,22 @@ async def handle_event_tail_live(server: Any, ctx: HandlerContext, reader: Any, 
                 and "relay" not in fresh_caps
                 and not project_id
                 and not task_id
+                and bool(agent_id)
             )
 
-            query = """
-            SELECT seq, id, ts, type, project_id, task_id, run_id, approval_id,
-                   actor_id, actor_kind, via, relayed_by, credential_id,
-                   from_state, to_state, reason, payload_json, request_id,
-                   prev_hash, hash, user_mac
-            FROM events
-            WHERE seq > ?
-        """
-            params: List[Any] = [last_seq]
-
-            if project_id:
-                query += " AND project_id = ?"
-                params.append(project_id)
-            if task_id:
-                query += " AND task_id = ?"
-                params.append(task_id)
-            if event_type:
-                query += " AND type = ?"
-                params.append(event_type)
-
-            if apply_own_filter and agent_id:
-                query += """ AND (
-                actor_id = ?
-                OR task_id IN (SELECT id FROM tasks WHERE assignee_agent_id = ?)
-                OR project_id IN (
-                    SELECT project_id FROM lead_assignments WHERE agent_id = ?
-                    UNION
-                    SELECT id FROM projects WHERE origin_principal_id = ?
-                )
-            )"""
-                params.extend([agent_id, agent_id, agent_id, agent_id])
-
-            query += " ORDER BY seq ASC LIMIT 100;"
-
-            cur = ctx.conn.execute(query, params)
-            rows = cur.fetchall()
+            rows = _query_events(
+                ctx.conn,
+                project_id=project_id,
+                task_id=task_id,
+                event_type=event_type,
+                since_seq=last_seq,
+                apply_own_filter=apply_own_filter,
+                agent_id=agent_id,
+                limit=100,
+            )
 
             for r in rows:
-                payload = {}
-                try:
-                    payload = json.loads(r["payload_json"])
-                except Exception:
-                    pass
-                event_obj = {
-                    "seq": r["seq"],
-                    "id": r["id"],
-                    "ts": r["ts"],
-                    "type": r["type"],
-                    "project_id": r["project_id"],
-                    "task_id": r["task_id"],
-                    "run_id": r["run_id"],
-                    "approval_id": r["approval_id"],
-                    "actor_id": r["actor_id"],
-                    "actor_kind": r["actor_kind"],
-                    "via": r["via"],
-                    "relayed_by": r["relayed_by"],
-                    "credential_id": r["credential_id"],
-                    "from_state": r["from_state"],
-                    "to_state": r["to_state"],
-                    "reason": redact(r["reason"]) if isinstance(r["reason"], str) else r["reason"],
-                    "payload": redact_value(payload),
-                    "request_id": redact(r["request_id"]) if isinstance(r["request_id"], str) else r["request_id"],
-                    "prev_hash": r["prev_hash"],
-                    "hash": r["hash"],
-                    "user_mac": r["user_mac"],
-                }
-                writer.write((json.dumps(event_obj) + "\n").encode("utf-8"))
+                writer.write((json.dumps(_format_event_row(r)) + "\n").encode("utf-8"))
                 last_seq = r["seq"]
 
             if rows:
@@ -276,95 +273,36 @@ def _list_events(ctx: HandlerContext, op: str) -> HandlerResult:
     project_id = _str_arg(ctx.args.get("project"), "project")
     task_id = _str_arg(ctx.args.get("task"), "task")
     event_type = _str_arg(ctx.args.get("type"), "type")
-    since_seq = ctx.args.get("since")
+    since_seq = _int_arg(ctx.args.get("since"), "since", 0, MAX_INT64)
     limit = _int_arg(ctx.args.get("limit"), "limit", 1, 10000)
     if limit is None:
-        limit = 100 if op == "event.tail" else 50
-    since_seq = _int_arg(since_seq, "since", 0, MAX_INT64)
-
-    if op == "event.tail" and since_seq is None:
-        cur_m = ctx.conn.execute("SELECT MAX(seq) as m FROM events;")
-        row_m = cur_m.fetchone()
-        since_seq = row_m["m"] if row_m and row_m["m"] is not None else 0
+        limit = 50
 
     check_authz(ctx.conn, op, ctx.principal, ctx.actor_kind, ctx.via, project_id=project_id, task_id=task_id)
-
-    query = """
-        SELECT seq, id, ts, type, project_id, task_id, run_id, approval_id,
-               actor_id, actor_kind, via, relayed_by, credential_id,
-               from_state, to_state, reason, payload_json, request_id,
-               prev_hash, hash, user_mac
-        FROM events
-        WHERE 1=1
-    """
-    params: List[Any] = []
 
     scope_project = lead_run_token_scope(ctx.principal, ctx.via)
     if scope_project is not None:
         # Review m2-r9 finding 1(a): a lead run token reads only its own project's events.
         project_id = scope_project
-    if project_id:
-        query += " AND project_id = ?"
-        params.append(project_id)
-    if task_id:
-        query += " AND task_id = ?"
-        params.append(task_id)
-    if event_type:
-        query += " AND type = ?"
-        params.append(event_type)
-    if since_seq is not None:
-        query += " AND seq > ?"
-        params.append(int(since_seq))
 
     caps = ctx.principal.get("capabilities", [])
     if not caps and ctx.principal.get("id"):
         caps = get_agent_capabilities(ctx.conn, ctx.principal["id"])
-    if scope_project is None and ctx.actor_kind != "user" and "relay" not in caps and not project_id and not task_id:
-        agent_id = ctx.principal.get("id")
-        query += """ AND (
-            actor_id = ?
-            OR task_id IN (SELECT id FROM tasks WHERE assignee_agent_id = ?)
-            OR project_id IN (
-                SELECT project_id FROM lead_assignments WHERE agent_id = ?
-                UNION
-                SELECT id FROM projects WHERE origin_principal_id = ?
-            )
-        )"""
-        params.extend([agent_id, agent_id, agent_id, agent_id])
-
-    query += " ORDER BY seq ASC LIMIT ?;"
-    params.append(limit)
-
-    cur = ctx.conn.execute(query, params)
-    items: List[Dict[str, Any]] = []
-    for r in cur.fetchall():
-        payload = {}
-        try:
-            payload = json.loads(r["payload_json"])
-        except Exception:
-            pass
-        items.append({
-            "seq": r["seq"],
-            "id": r["id"],
-            "ts": r["ts"],
-            "type": r["type"],
-            "project_id": r["project_id"],
-            "task_id": r["task_id"],
-            "run_id": r["run_id"],
-            "approval_id": r["approval_id"],
-            "actor_id": r["actor_id"],
-            "actor_kind": r["actor_kind"],
-            "via": r["via"],
-            "relayed_by": r["relayed_by"],
-            "credential_id": r["credential_id"],
-            "from_state": r["from_state"],
-            "to_state": r["to_state"],
-            "reason": redact(r["reason"]) if isinstance(r["reason"], str) else r["reason"],
-            "payload": redact_value(payload),
-            "request_id": redact(r["request_id"]) if isinstance(r["request_id"], str) else r["request_id"],
-            "prev_hash": r["prev_hash"],
-            "hash": r["hash"],
-            "user_mac": r["user_mac"],
-        })
-
-    return HandlerResult(data={"items": items})
+    apply_own_filter = (
+        scope_project is None
+        and ctx.actor_kind != "user"
+        and "relay" not in caps
+        and not project_id
+        and not task_id
+    )
+    rows = _query_events(
+        ctx.conn,
+        project_id=project_id,
+        task_id=task_id,
+        event_type=event_type,
+        since_seq=since_seq,
+        apply_own_filter=apply_own_filter,
+        agent_id=ctx.principal.get("id"),
+        limit=limit,
+    )
+    return HandlerResult(data={"items": [_format_event_row(r) for r in rows]})

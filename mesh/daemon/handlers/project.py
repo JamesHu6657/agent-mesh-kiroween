@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
@@ -17,10 +16,9 @@ from mesh.core.authz import (
     check_authz,
     get_agent_capabilities,
     get_project_active_lead,
-    is_project_lead,
     lead_run_token_scope,
 )
-from mesh.core.clock import now_iso_utc, parse_duration
+from mesh.core.clock import now_iso_utc
 from mesh.core.events import record_event
 from mesh.core.ids import generate_id
 from mesh.core.paths import check_install_path_secure, get_install_root, is_path_equal_or_parent
@@ -40,7 +38,7 @@ from mesh.core.workspaces import (
     list_project_ws_reservation_keys,
 )
 from mesh.core.redact import redact, redact_value
-from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult
+from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult, parse_wait_timeout
 from mesh.daemon.handlers.inbox import _recheck_wait_authz
 from mesh.errors import MeshError
 
@@ -675,11 +673,8 @@ def handle_project_list(ctx: HandlerContext) -> HandlerResult:
     return HandlerResult(data={"items": items, "next_cursor": None})
 
 
-def handle_project_show(ctx: HandlerContext) -> HandlerResult:
-    """Show details, criteria, and progress of a project."""
-    project_id = _require_authorized_project_id(ctx, "project.show")
-
-    cur = ctx.conn.execute(
+def _fetch_project_row(conn: Any, project_id: str) -> Any:
+    cur = conn.execute(
         """SELECT pr.id, pr.name, pr.goal, pr.status, pr.plan_gate_mode, pr.permission_mode, pr.created_via,
                   pr.created_at, pr.updated_at, pr.completed_at, pr.origin_ref,
                   op.name as origin, lp.name as lead,
@@ -700,22 +695,31 @@ def handle_project_show(ctx: HandlerContext) -> HandlerResult:
             message=f"Project '{project_id}' not found",
             details={"project_id": project_id},
         )
+    return row
 
+
+def _format_project_detail(conn: Any, row: Any) -> Dict[str, Any]:
     data = dict(row)
     repo_cols = {k: data.pop(k) for k in ("repo_path", "base_branch", "integration_branch",
                                           "base_commit", "test_command_json")}
     if repo_cols["repo_path"]:
         data.update(_repo_view(repo_cols))
 
-    # Fetch criteria
-    ccur = ctx.conn.execute(
+    ccur = conn.execute(
         """SELECT id, ordinal, text, created_at, superseded_at
            FROM acceptance_criteria
            WHERE project_id = ? AND superseded_at IS NULL
            ORDER BY ordinal ASC;""",
-        (project_id,),
+        (row["id"],),
     )
     data["criteria"] = [dict(r) for r in ccur.fetchall()]
+    return data
+
+
+def handle_project_show(ctx: HandlerContext) -> HandlerResult:
+    """Show details, criteria, and progress of a project."""
+    project_id = _require_authorized_project_id(ctx, "project.show")
+    data = _format_project_detail(ctx.conn, _fetch_project_row(ctx.conn, project_id))
 
     if ctx.args.get("history"):
         lcur = ctx.conn.execute(
@@ -2352,28 +2356,7 @@ def handle_project_note(ctx: HandlerContext) -> HandlerResult:
 async def handle_project_wait(server: Any, ctx: HandlerContext, reader: Any = None) -> HandlerResult:
     """Block until project reaches completed or terminal state per plan §13."""
     project_id = _require_authorized_project_id(ctx, "project.wait")
-
-    cur = ctx.conn.execute(
-        """SELECT pr.id, pr.name, pr.goal, pr.status, pr.plan_gate_mode, pr.permission_mode, pr.created_via,
-                  pr.created_at, pr.updated_at, pr.completed_at, pr.origin_ref,
-                  op.name as origin, lp.name as lead,
-                  pr.repo_path, pr.base_branch, pr.integration_branch, pr.base_commit,
-                  pr.test_command_json
-           FROM projects pr
-           LEFT JOIN principals op ON pr.origin_principal_id = op.id
-           LEFT JOIN lead_assignments la ON pr.id = la.project_id AND la.ended_at IS NULL
-           LEFT JOIN principals lp ON la.agent_id = lp.id
-           WHERE pr.id = ?;""",
-        (project_id,),
-    )
-    row = cur.fetchone()
-    if not row:
-        raise MeshError(
-            code=c.NOT_FOUND,
-            exit_code=c.EXIT_NOT_FOUND,
-            message=f"Project '{project_id}' not found",
-            details={"project_id": project_id},
-        )
+    _fetch_project_row(ctx.conn, project_id)
 
     until = ctx.args.get("until", "completed")
     if not isinstance(until, str):
@@ -2396,30 +2379,7 @@ async def handle_project_wait(server: Any, ctx: HandlerContext, reader: Any = No
             details={"param": "until"},
         )
 
-    timeout_val = ctx.args.get("timeout")
-    if not timeout_val:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--timeout is required for project wait",
-            details={"param": "timeout"},
-        )
-    try:
-        timeout_s = parse_duration(timeout_val)
-    except ValueError:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message=f"Invalid duration format: '{timeout_val}'",
-            details={"param": "timeout"},
-        )
-    if timeout_s <= 0:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="Timeout must be greater than zero",
-            details={"param": "timeout"},
-        )
+    timeout_s = parse_wait_timeout(ctx, required=True, label="project wait")
 
     start_mono = time.monotonic()
     end_mono = start_mono + timeout_s
@@ -2437,35 +2397,9 @@ async def handle_project_wait(server: Any, ctx: HandlerContext, reader: Any = No
 
             # Blind review P2: re-check credential and access on every pass of the wait.
             _recheck_wait_authz(ctx, "project.wait", project_id=project_id)
-            cur = ctx.conn.execute(
-                """SELECT pr.id, pr.name, pr.goal, pr.status, pr.plan_gate_mode, pr.permission_mode, pr.created_via,
-                          pr.created_at, pr.updated_at, pr.completed_at, pr.origin_ref,
-                          op.name as origin, lp.name as lead,
-                          pr.repo_path, pr.base_branch, pr.integration_branch, pr.base_commit,
-                          pr.test_command_json
-                   FROM projects pr
-                   LEFT JOIN principals op ON pr.origin_principal_id = op.id
-                   LEFT JOIN lead_assignments la ON pr.id = la.project_id AND la.ended_at IS NULL
-                   LEFT JOIN principals lp ON la.agent_id = lp.id
-                   WHERE pr.id = ?;""",
-                (project_id,),
-            )
-            row = cur.fetchone()
+            row = _fetch_project_row(ctx.conn, project_id)
             if match_fn(row["status"]):
-                data = dict(row)
-                repo_cols = {k: data.pop(k) for k in ("repo_path", "base_branch", "integration_branch",
-                                                      "base_commit", "test_command_json")}
-                if repo_cols["repo_path"]:
-                    data.update(_repo_view(repo_cols))
-                ccur = ctx.conn.execute(
-                    """SELECT id, ordinal, text, created_at, superseded_at
-                       FROM acceptance_criteria
-                       WHERE project_id = ? AND superseded_at IS NULL
-                       ORDER BY ordinal ASC;""",
-                    (project_id,),
-                )
-                data["criteria"] = [dict(r) for r in ccur.fetchall()]
-                return HandlerResult(data=data)
+                return HandlerResult(data=_format_project_detail(ctx.conn, row))
 
             remaining = end_mono - time.monotonic()
             if remaining <= 0:

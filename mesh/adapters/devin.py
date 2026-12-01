@@ -48,11 +48,9 @@ check (``ENV_WIDENERS``) run for no supported profile today; build() keeps them 
 that comes back with per-run deny rules (docs, "Future work").
 """
 
-import errno
 import os
 import re
 import sqlite3
-import stat
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -383,6 +381,7 @@ class DevinAdapter(Adapter):
     max_argv_prompt_bytes = 100_000  # the prompt goes in --prompt-file; kept for the shared limit
     launch_enabled = False
     launch_milestone = "M3"
+    stop_on_tripwire = True
     #: devin reports auth/quota/model failures as "Error: ..." on stderr and exits 1, so a
     #: non-zero exit takes the parsed meaning as its reason (same switch as codex/claude).
     nonzero_exit_uses_stream_meaning = True
@@ -399,11 +398,6 @@ class DevinAdapter(Adapter):
             "resume": Capability("resume", supported="no", verification="none",
                                  note="no session id is printed in print mode"),
         }
-
-    def resolve_binary(self, binary_path: Optional[str] = None) -> Optional[str]:
-        if binary_path:
-            return super().resolve_binary(binary_path)
-        return vs.resolve_on_path(self.binary_names)
 
     def profile_flags(self, profile: str) -> List[str]:
         mode = PERMISSION_MODES.get(profile)

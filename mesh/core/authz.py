@@ -299,25 +299,6 @@ LEAD_RUN_TOKEN_TASK_CMDS = frozenset({
     "run.activity",
 })
 
-#: Documentation of the lead run-token list/read commands that name no project. Each
-#: handler confines itself to `scope.project_id` by calling `lead_run_token_scope`
-#: (review m2-r9 finding 1(a), r9c N1), so a lead turn never sees another project's
-#: rows. This set is not consulted at runtime.
-LEAD_RUN_TOKEN_SCOPED_READS = frozenset({
-    "project.list",
-    "task.list",
-    "event.list",
-    "event.tail",
-    "run.list",
-    "inbox.list",
-    "inbox.wait",
-    "inbox.ack",
-    "approval.list",
-    "workspace.list",
-    "chat.list",
-    "plan.list",
-})
-
 
 #: Mutating commands in `LEAD_RUN_TOKEN_CMDS`: refused once the project is cancelled.
 LEAD_RUN_TOKEN_MUTATING_CMDS = frozenset({

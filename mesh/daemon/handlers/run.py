@@ -13,8 +13,6 @@ import json
 import os
 import re
 import secrets
-import shutil
-import signal
 import sqlite3
 import stat
 import sys
@@ -984,12 +982,6 @@ def _commits_beyond_base(
 
 
 _allowed_workspace_roots = allowed_workspace_roots
-
-
-def _has_symlink_ancestor(path: str) -> bool:
-    from mesh.core.paths import has_symlink_component
-
-    return has_symlink_component(path)
 
 
 def _verify_workspace_ancestors_not_symlinked(
@@ -2494,31 +2486,6 @@ def _validate_workspace_delete(
     }
 
 
-async def prepare_workspace_delete(ctx: HandlerContext) -> None:
-    """Validate and delete task workspace off the event loop and before ``BEGIN IMMEDIATE``."""
-    if ctx.dry_run:
-        return
-    plan = _validate_workspace_delete(ctx, consume_approval=False, create_approval_if_missing=False)
-    if plan is None:
-        return
-    deleted = False
-    if plan["stripped"] and plan["real"] and plan["matched_root"]:
-        deleted = await asyncio.to_thread(
-            _delete_workspace_dir_sync,
-            plan["stripped"],
-            plan["real"],
-            plan["matched_root"],
-            plan["project_id"],
-            plan["task_id"],
-            plan["repo_path"],
-        )
-    ctx.prepared_delete = {  # type: ignore[attr-defined]
-        "deleted": deleted,
-        "real": plan["real"],
-        "path": plan["path"],
-    }
-
-
 async def run_workspace_delete(server: Any, ctx: HandlerContext) -> HandlerResult:
     """3-phase atomic reservation flow for ``workspace.delete`` (TX1 reserve -> worker -> TX2 finalize)."""
     conn = ctx.conn
@@ -2899,10 +2866,7 @@ def handle_workspace_delete(ctx: HandlerContext) -> HandlerResult:
             events=["workspace.deleted"],
         )
 
-    prepared = getattr(ctx, "prepared_delete", None)
-    if prepared is not None:
-        deleted = bool(prepared["deleted"])
-    elif plan["stripped"] and real and plan["matched_root"]:
+    if plan["stripped"] and real and plan["matched_root"]:
         deleted = _delete_workspace_dir_sync(
             plan["stripped"],
             real,

@@ -45,7 +45,6 @@ Safety rules:
 import contextvars
 import errno
 import os
-import signal
 import sys
 import threading
 import time

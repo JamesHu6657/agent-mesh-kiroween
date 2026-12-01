@@ -2,10 +2,10 @@
 
 import json
 import sqlite3
-from typing import Any, Dict, List, Set
+from typing import Any, List, Set
 
 import mesh.constants as c
-from mesh.core.authz import check_authz, is_project_lead
+from mesh.core.authz import check_authz
 from mesh.core.events import record_event
 from mesh.daemon.handlers.base import HandlerContext, HandlerResult
 from mesh.errors import MeshError

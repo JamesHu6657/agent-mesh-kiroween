@@ -571,29 +571,10 @@ def compute_task_diff(
             max_bytes=budget,
             deadline=deadline,
         )
-        if meta_error is not None:
-            base_result.update(
-                {
-                    "available": False,
-                    "truncated": True,
-                    "total_bytes": 0,
-                    "stat": _empty_stat(),
-                    "files": [],
-                    "reason": meta_error,
-                }
-            )
-            return redact_value(base_result)
-        base_result.update(
-            {
-                "available": True,
-                "truncated": truncated or st_capped or not st_ok,
-                "total_bytes": total_bytes,
-                "stat": stat,
-                "files": files,
-                "reason": None,
-            }
+        return _finalize_diff_result(
+            base_result, files, stat, truncated, total_bytes, meta_error,
+            extra_truncated=st_capped or not st_ok,
         )
-        return redact_value(base_result)
 
     # Fallback when task worktree was pruned/not yet created: compare branch ref against base_commit
     fallback_cwd = integ_wt if (integ_wt and os.path.isdir(integ_wt)) else trusted_repo
@@ -624,6 +605,19 @@ def compute_task_diff(
         max_bytes=budget,
         deadline=deadline,
     )
+    return _finalize_diff_result(base_result, files, stat, truncated, total_bytes, meta_error)
+
+
+def _finalize_diff_result(
+    base_result: Dict[str, Any],
+    files: List[Dict[str, Any]],
+    stat: Dict[str, Any],
+    truncated: bool,
+    total_bytes: int,
+    meta_error: Optional[str],
+    *,
+    extra_truncated: bool = False,
+) -> Dict[str, Any]:
     if meta_error is not None:
         base_result.update(
             {
@@ -639,7 +633,7 @@ def compute_task_diff(
     base_result.update(
         {
             "available": True,
-            "truncated": truncated,
+            "truncated": truncated or extra_truncated,
             "total_bytes": total_bytes,
             "stat": stat,
             "files": files,
@@ -745,26 +739,7 @@ def compute_project_diff(
         max_bytes=budget,
         deadline=deadline,
     )
-    if meta_error is not None:
-        base_result.update(
-            {
-                "available": False,
-                "truncated": True,
-                "total_bytes": 0,
-                "stat": _empty_stat(),
-                "files": [],
-                "reason": meta_error,
-            }
-        )
-        return redact_value(base_result)
-    base_result.update(
-        {
-            "available": True,
-            "truncated": truncated or log_capped or not log_ok,
-            "total_bytes": total_bytes,
-            "stat": stat,
-            "files": files,
-            "reason": None,
-        }
+    return _finalize_diff_result(
+        base_result, files, stat, truncated, total_bytes, meta_error,
+        extra_truncated=log_capped or not log_ok,
     )
-    return redact_value(base_result)

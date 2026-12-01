@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from mesh.core.redact import redact, redact_value
 from mesh.core.canonical import canonical_json

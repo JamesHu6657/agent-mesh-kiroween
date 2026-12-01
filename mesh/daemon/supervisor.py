@@ -265,16 +265,6 @@ def _evict_run_jobs(active_ids: Set[str]) -> None:
                 pass
 
 
-def is_win_cmd_shim(binary: str) -> bool:
-    """Return True on Windows when *binary* targets (or resolves via PATH to) ``.cmd``/``.bat``."""
-    if sys.platform != "win32" or not isinstance(binary, str) or not binary:
-        return False
-    if binary.lower().endswith(_WIN_CMD_EXTS):
-        return True
-    resolved = shutil.which(binary)
-    return bool(resolved and resolved.lower().endswith(_WIN_CMD_EXTS))
-
-
 def apply_cmd_pointer_fallback(
     argv: List[str],
     strategy: str,
@@ -1727,22 +1717,6 @@ def revoke_run_token(conn: sqlite3.Connection, run_id: str) -> None:
     unregister_secret(f"run_token:{run_id}")
 
 
-def run_token_scope(conn: sqlite3.Connection, run_id: str) -> Optional[Dict[str, Any]]:
-    """Return the stored scope of a run's token (used by tests and the supervisor)."""
-    cur = conn.execute(
-        "SELECT scope_json FROM credentials WHERE kind = 'run_token' "
-        "AND json_extract(scope_json, '$.run_id') = ? LIMIT 1;",
-        (run_id,),
-    )
-    row = cur.fetchone()
-    if not row or not row["scope_json"]:
-        return None
-    try:
-        return json.loads(row["scope_json"])
-    except (ValueError, TypeError):
-        return None
-
-
 def _log_meshd(home: str, msg: str, *, level: str = "ERROR") -> None:
     from mesh.daemon.scheduler import _log_to_meshd
 
@@ -1829,12 +1803,6 @@ def _evict_ws_prep(candidate_ids: Set[str]) -> None:
     with _WS_PREP_LOCK:
         for tid in [t for t, e in _WS_PREP.items() if e["done"] and t not in candidate_ids]:
             del _WS_PREP[tid]
-
-
-def code_workspace_prep_in_flight() -> int:
-    """Worker threads still preparing a worktree (tests and diagnostics)."""
-    with _WS_PREP_LOCK:
-        return sum(1 for e in _WS_PREP.values() if not e["done"])
 
 
 def _fail_workspace_error(conn: sqlite3.Connection, task: Mapping[str, Any], details: Dict[str, Any]) -> None:
@@ -2193,7 +2161,7 @@ SEEN_UNUSABLE = "unusable"  # seen.json exists but cannot be trusted
 _SEEN_UNUSABLE: Set[str] = set()
 #: Runs whose last seen.json write failed: retried on every later tick until it succeeds.
 _SEEN_DIRTY: Set[str] = set()
-#: r4c: run id -> why its seen.json is unusable (see SEEN_REASONS).
+#: r4c: run id -> why its seen.json is unusable.
 _SEEN_REASON: Dict[str, str] = {}
 #: r4c: run id -> (mtime_ns, size) of seen.json when last loaded as unusable (None if
 #: the file could not be stat'ed); a change triggers a reload while the run is held.
@@ -2219,10 +2187,6 @@ _SEEN_EVENT_DONE: Set[str] = set()
 #: seen.json is missing but has a persisted hold stays held (see :func:`seen_for`).
 _SEEN_PERSISTED: Dict[str, str] = {}
 SEEN_HOLD_META_PREFIX = "seen_hold:"
-
-#: r4c: the ``reason`` values of ``run.seen_unusable``.
-SEEN_REASONS = ("missing_fields", "bad_type", "run_id_mismatch", "pgid_mismatch",
-                "sid_mismatch", "unreadable", "invalid_json")
 
 
 def _is_int(v: Any) -> bool:

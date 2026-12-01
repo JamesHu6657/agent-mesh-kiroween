@@ -235,16 +235,18 @@ def _alias(args: Dict[str, Any], src: str, dst: str) -> None:
         args[dst] = args.pop(src)
 
 
-def strip_mesh_actions_blocks(final_text: str) -> str:
-    """Remove all fenced `mesh-actions` blocks from lead final text."""
-    if not isinstance(final_text, str) or not final_text:
-        return ""
+def _strip_fenced_lines(
+    final_text: str,
+    *,
+    only_lang: Optional[str] = None,
+    replace_with_blank: bool = False,
+) -> List[str]:
     lines = [line[:-1] if line.endswith("\r") else line for line in final_text.split("\n")]
     out: List[str] = []
     index = 0
     while index < len(lines):
         opening = _OPEN_RE.match(lines[index])
-        if opening is not None and opening.group(2).strip() == "mesh-actions":
+        if opening is not None and (only_lang is None or opening.group(2).strip() == only_lang):
             fence = opening.group(1)
             index += 1
             while index < len(lines):
@@ -253,10 +255,19 @@ def strip_mesh_actions_blocks(final_text: str) -> str:
                     index += 1
                     break
                 index += 1
+            if replace_with_blank:
+                out.append("")
             continue
         out.append(lines[index])
         index += 1
-    return "\n".join(out).strip()
+    return out
+
+
+def strip_mesh_actions_blocks(final_text: str) -> str:
+    """Remove all fenced `mesh-actions` blocks from lead final text."""
+    if not isinstance(final_text, str) or not final_text:
+        return ""
+    return "\n".join(_strip_fenced_lines(final_text, only_lang="mesh-actions")).strip()
 
 
 def extract_fallback_reply_text(final_text: str, max_len: int = 500) -> str:
@@ -268,25 +279,7 @@ def extract_fallback_reply_text(final_text: str, max_len: int = 500) -> str:
     """
     if not isinstance(final_text, str) or not final_text:
         return ""
-    lines = [line[:-1] if line.endswith("\r") else line for line in final_text.split("\n")]
-    stripped_lines: List[str] = []
-    index = 0
-    while index < len(lines):
-        opening = _OPEN_RE.match(lines[index])
-        if opening is not None:
-            fence = opening.group(1)
-            index += 1
-            while index < len(lines):
-                closing = _CLOSE_RE.match(lines[index])
-                if closing is not None and len(closing.group(1)) >= len(fence):
-                    index += 1
-                    break
-                index += 1
-            # Separate paragraphs around stripped code blocks
-            stripped_lines.append("")
-            continue
-        stripped_lines.append(lines[index])
-        index += 1
+    stripped_lines = _strip_fenced_lines(final_text, replace_with_blank=True)
 
     # Collect first non-empty paragraph
     para_lines: List[str] = []

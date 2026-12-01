@@ -1,12 +1,11 @@
 """Project resource commands: create, list, show, leads, update, pause, resume, cancel, set-lead, complete, note, deliver, wait."""
 
 import argparse
-import json
 import os
-import sys
 from typing import Any, Dict
 
 from mesh.client import MeshClient
+from mesh.cli.commands import _require_wait_timeout
 from mesh.errors import MeshError
 import mesh.constants as c
 
@@ -182,21 +181,7 @@ def register_project_commands(subparsers: argparse._SubParsersAction, parent_par
 
 
 def handle_project_wait(args: argparse.Namespace) -> Dict[str, Any]:
-    if getattr(args, "dry_run", False):
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--dry-run is not supported on 'project wait'",
-            details={"param": "dry_run"},
-        )
-    timeout_val = getattr(args, "timeout", None)
-    if not timeout_val:
-        raise MeshError(
-            code=c.INVALID_ARGUMENT,
-            exit_code=c.EXIT_USAGE,
-            message="--timeout is required for project wait",
-            details={"param": "timeout"},
-        )
+    timeout_val = _require_wait_timeout(args, "project wait")
     client = MeshClient(home=args.home)
     payload = {
         "project_id": args.project_id,
@@ -214,9 +199,8 @@ def _abs_repo(repo: Any) -> Any:
     return repo
 
 
-def handle_project_create(args: argparse.Namespace) -> Dict[str, Any]:
-    client = MeshClient(home=args.home)
-    payload = {
+def _build_project_create_payload(args: argparse.Namespace) -> Dict[str, Any]:
+    return {
         "repo": _abs_repo(getattr(args, "repo", None)),
         "title": getattr(args, "title", None),
         "goal": getattr(args, "goal", None),
@@ -227,7 +211,11 @@ def handle_project_create(args: argparse.Namespace) -> Dict[str, Any]:
         "depends_on_project": getattr(args, "depends_on_project", None) or getattr(args, "depends_on_projects", None) or [],
         "origin_ref": getattr(args, "origin_ref", None),
     }
-    resp = client.execute_cmd(args, "project.create", payload)
+
+
+def handle_project_create(args: argparse.Namespace) -> Dict[str, Any]:
+    client = MeshClient(home=args.home)
+    resp = client.execute_cmd(args, "project.create", _build_project_create_payload(args))
     return resp.get("data", {})
 
 

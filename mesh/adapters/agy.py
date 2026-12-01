@@ -12,7 +12,6 @@ from mesh.adapters.base import (
     Adapter,
     Capability,
     CommandSpec,
-    EffortNotAllowed,
     EXPECTED_HELP_HASHES,
     Probe,
     ProfileUnsupported,

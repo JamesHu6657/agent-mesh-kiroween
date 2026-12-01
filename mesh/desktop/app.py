@@ -19,15 +19,10 @@ from mesh.core.paths import resolve_home
 from mesh.core.redact import redact
 from mesh.desktop.bridge import (
     CAPABILITIES,
-    DEFAULT_WINDOW_HEIGHT,
-    DEFAULT_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH,
     DesktopBridge,
     DesktopJsApi,
     append_desktop_log,
     asset_dir,
-    compute_initial_window_geometry,
     compute_saved_window_placement,
     index_html_path,
 )
@@ -39,11 +34,8 @@ REQUIRED_ASSET_FILES = ("index.html", "styles.css", "i18n.js", "app.js")
 WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 WEBVIEW2_DOWNLOAD_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 _WIN32_MB_OK = 0x00000000
-_WIN32_MB_YESNO = 0x00000004
 _WIN32_MB_ICONERROR = 0x00000010
-_WIN32_MB_ICONWARNING = 0x00000030
 _WIN32_MB_ICONINFORMATION = 0x00000040
-_WIN32_IDYES = 6
 
 
 def _load_win32_user32() -> Any:
@@ -76,25 +68,6 @@ def _show_win32_dialog(title: str, message: str, *, icon_flag: int = _WIN32_MB_I
 def _show_win32_error_dialog(title: str, message: str) -> bool:
     """Show a native Windows error MessageBox when running without stderr (pythonw/gui-script)."""
     return _show_win32_dialog(title, message, icon_flag=_WIN32_MB_ICONERROR)
-
-
-def _show_win32_yesno_dialog(title: str, message: str, *, icon_flag: int = _WIN32_MB_ICONWARNING) -> Optional[bool]:
-    """Show a native Windows Yes/No MessageBox, returning True/False or None if unavailable."""
-    try:
-        user32 = _load_win32_user32()
-        if user32 is None:
-            return None
-        msgbox = getattr(user32, "MessageBoxW", None)
-        if not callable(msgbox):
-            return None
-        win_dll_cls = getattr(ctypes, "WinDLL", None)
-        if isinstance(win_dll_cls, type) and isinstance(user32, win_dll_cls):
-            msgbox.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
-            msgbox.restype = ctypes.c_int
-        res = int(msgbox(0, str(message), str(title), _WIN32_MB_YESNO | int(icon_flag)))
-        return res == _WIN32_IDYES
-    except Exception:
-        return None
 
 
 def _write_json_stream(stream: Any, payload: Dict[str, Any]) -> None:

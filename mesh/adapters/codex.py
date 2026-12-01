@@ -145,6 +145,7 @@ class CodexAdapter(Adapter):
     max_argv_prompt_bytes = 100_000  # the prompt goes on stdin; kept for the shared limit
     launch_enabled = False
     launch_milestone = "M3"
+    stop_on_tripwire = True
     #: supervisor._vendor_nonzero_failure: codex reports auth/quota/network failures in the
     #: stdout stream and exits 1, so a non-zero exit takes the parsed meaning as its reason.
     nonzero_exit_uses_stream_meaning = True
@@ -159,11 +160,6 @@ class CodexAdapter(Adapter):
             "resume": Capability("resume", supported="unknown", verification="none",
                                  note="codex exec resume <SESSION_ID>"),
         }
-
-    def resolve_binary(self, binary_path: Optional[str] = None) -> Optional[str]:
-        if binary_path:
-            return super().resolve_binary(binary_path)
-        return vs.resolve_on_path(self.binary_names)
 
     def profile_flags(self, profile: str) -> List[str]:
         if profile == "readonly":

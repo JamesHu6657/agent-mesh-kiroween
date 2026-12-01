@@ -9,7 +9,7 @@ Rules:
 
 import hashlib
 import json
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set
 
 EXCLUDED_OP_KEYS: Set[str] = {
     "idempotency_key",

@@ -114,6 +114,7 @@ class ClaudeAdapter(Adapter):
     max_argv_prompt_bytes = 100_000  # the prompt goes on stdin; kept for the shared limit
     launch_enabled = False
     launch_milestone = "M3"
+    stop_on_tripwire = True
     #: supervisor._vendor_nonzero_failure: Claude Code prints run failures as the stdout
     #: result and exits non-zero, so a non-zero exit takes the parsed meaning as its reason.
     nonzero_exit_uses_stream_meaning = True
@@ -127,11 +128,6 @@ class ClaudeAdapter(Adapter):
             "reasoning_effort": Capability("reasoning_effort", supported="yes", verification="none", note="--effort"),
             "resume": Capability("resume", supported="unknown", verification="none", note="--resume <session id>"),
         }
-
-    def resolve_binary(self, binary_path: Optional[str] = None) -> Optional[str]:
-        if binary_path:
-            return super().resolve_binary(binary_path)
-        return vs.resolve_on_path(self.binary_names)
 
     def profile_flags(self, profile: str) -> List[str]:
         # Permission prompts are never skipped below `unrestricted`: dontAsk denies whatever

@@ -707,30 +707,10 @@ def _parse_bridge_int(
 ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
     """Parse an integer bridge argument or return an ``INVALID_ARGUMENT`` error envelope."""
     err_msg = _tr(lang, f"参数 '{name}' 必须为整数", f"Parameter '{name}' must be an integer")
-    if isinstance(value, bool):
-        return (
-            None,
-            _error_envelope(
-                c.INVALID_ARGUMENT,
-                err_msg,
-                exit_code=c.EXIT_USAGE,
-                details={"param": name},
-            ),
-        )
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return (value, None)
-    if isinstance(value, float):
-        if math.isfinite(value) and value.is_integer():
-            return (int(value), None)
-        return (
-            None,
-            _error_envelope(
-                c.INVALID_ARGUMENT,
-                err_msg,
-                exit_code=c.EXIT_USAGE,
-                details={"param": name},
-            ),
-        )
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return (int(value), None)
     if isinstance(value, str):
         try:
             return (int(value.strip()), None)

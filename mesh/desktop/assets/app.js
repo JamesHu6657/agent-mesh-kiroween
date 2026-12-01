@@ -245,9 +245,6 @@
   const NEED_YOU_STATES = new Set([
     "submitted", "rework", "merge_failed", "failed", "escalated", "cancelling"
   ]);
-  const IN_PROGRESS_STATES = new Set([
-    "created", "assigned", "queued", "running", "merging"
-  ]);
   const COMPLETED_STATES = new Set(["merged", "cancelled"]);
 
   const APPROVAL_POLICY_META = [
@@ -2923,10 +2920,6 @@
     return getLatestRunForTask(taskId);
   }
 
-  function isTaskScopedApproval(apr) {
-    return Boolean(apr && apr.task_id);
-  }
-
   function isApprovalActionableForProject(rawApr, prj = null) {
     if (!rawApr || !rawApr.id) return false;
     const apr = resolveHydratedApproval(rawApr.id) || rawApr;
@@ -2959,14 +2952,6 @@
       }
     }
     return null;
-  }
-
-  function getNonTaskPendingApprovals(activeProjectId) {
-    return STATE.approvals.filter(a => {
-      if (a.status !== "pending") return false;
-      if (isTaskScopedApproval(a)) return false;
-      return !a.project_id || a.project_id === activeProjectId;
-    });
   }
 
   function getTaskCreatedEvent(taskId) {
@@ -4769,27 +4754,31 @@
       fromChat.status !== fromList.status &&
       ["rejected", "cancelled", "expired", "consumed"].includes(fromList.status)
     ) {
-      merged.status = fromList.status;
-      merged.decided_via = fromList.decided_via || merged.decided_via || null;
-      merged.always_allow_effect = null;
-      merged.approvable = false;
-      merged.dismiss_only = false;
-      if (fromList.status === "rejected" && fromList.decided_via === "relayed") {
-        merged.available_actions = Array.isArray(fromList.available_actions)
-          ? fromList.available_actions.slice()
-          : [];
-        merged.decidable = merged.available_actions.length > 0;
-        merged.undecidable_reason = merged.decidable ? null : "rejected";
-        merged.unapprovable_reason = "rejected";
-      } else {
-        merged.available_actions = [];
-        merged.decidable = false;
-        merged.undecidable_reason = fromList.status;
-        merged.unapprovable_reason = fromList.status;
-        if (fromList.status === "expired") merged.expired = true;
-      }
+      applyTerminalListOverride(merged, fromList);
     }
     return merged;
+  }
+
+  function applyTerminalListOverride(merged, fromList) {
+    merged.status = fromList.status;
+    merged.decided_via = fromList.decided_via || merged.decided_via || null;
+    merged.always_allow_effect = null;
+    merged.approvable = false;
+    merged.dismiss_only = false;
+    if (fromList.status === "rejected" && fromList.decided_via === "relayed") {
+      merged.available_actions = Array.isArray(fromList.available_actions)
+        ? fromList.available_actions.slice()
+        : [];
+      merged.decidable = merged.available_actions.length > 0;
+      merged.undecidable_reason = merged.decidable ? null : "rejected";
+      merged.unapprovable_reason = "rejected";
+    } else {
+      merged.available_actions = [];
+      merged.decidable = false;
+      merged.undecidable_reason = fromList.status;
+      merged.unapprovable_reason = fromList.status;
+      if (fromList.status === "expired") merged.expired = true;
+    }
   }
 
   function resolvePlanApproval(plan) {
@@ -4815,25 +4804,7 @@
       ["rejected", "cancelled", "expired", "consumed"].includes(fromList.status) &&
       merged.status !== fromList.status
     ) {
-      merged.status = fromList.status;
-      merged.decided_via = fromList.decided_via || merged.decided_via || null;
-      merged.always_allow_effect = null;
-      merged.approvable = false;
-      merged.dismiss_only = false;
-      if (fromList.status === "rejected" && fromList.decided_via === "relayed") {
-        merged.available_actions = Array.isArray(fromList.available_actions)
-          ? fromList.available_actions.slice()
-          : [];
-        merged.decidable = merged.available_actions.length > 0;
-        merged.undecidable_reason = merged.decidable ? null : "rejected";
-        merged.unapprovable_reason = "rejected";
-      } else {
-        merged.available_actions = [];
-        merged.decidable = false;
-        merged.undecidable_reason = fromList.status;
-        merged.unapprovable_reason = fromList.status;
-        if (fromList.status === "expired") merged.expired = true;
-      }
+      applyTerminalListOverride(merged, fromList);
     }
     return merged;
   }
@@ -6024,7 +5995,7 @@
         }
       }
 
-      if (msg.kind === "approval_card" && msg.approval_id) {
+      const renderApprovalGateCard = () => {
         const meta = (msg.meta && typeof msg.meta === "object") ? msg.meta : {};
         const hydrated = resolveHydratedApproval(msg.approval_id) || {};
         const synthetic = {
@@ -6042,28 +6013,16 @@
         const apr = Object.assign(synthetic, hydrated);
         renderedApprovalIds.add(msg.approval_id);
         blocks.push(renderGateCardHtml(apr, msg.body, meta));
+      };
+
+      if (msg.kind === "approval_card" && msg.approval_id) {
+        renderApprovalGateCard();
         return;
       }
 
       if (msg.kind === "escalation_card") {
         if (msg.approval_id) {
-          const meta = (msg.meta && typeof msg.meta === "object") ? msg.meta : {};
-          const hydrated = resolveHydratedApproval(msg.approval_id) || {};
-          const synthetic = {
-            id: msg.approval_id,
-            project_id: prj.id,
-            category: meta.category || "permission_escalation",
-            op_type: meta.op || "",
-            op_hash: meta.op_hash || "",
-            task_id: msg.task_id || null,
-            summary: msg.body || ""
-          };
-          if (!Array.isArray(hydrated.available_actions) && Array.isArray(meta.actions) && meta.actions.length === 0) {
-            synthetic.available_actions = [];
-          }
-          const apr = Object.assign(synthetic, hydrated);
-          renderedApprovalIds.add(msg.approval_id);
-          blocks.push(renderGateCardHtml(apr, msg.body, meta));
+          renderApprovalGateCard();
           return;
         }
         const t = msg.task_id ? STATE.tasks.find(x => x.id === msg.task_id) : null;

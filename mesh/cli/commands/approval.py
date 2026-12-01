@@ -8,7 +8,7 @@ from typing import Any, Dict
 import mesh.constants as c
 from mesh.client import MeshClient
 from mesh.core.canonical import check_no_floats
-from mesh.errors import MeshError, NotImplementedInM1Error
+from mesh.errors import MeshError
 
 
 def register_approval_commands(subparsers: argparse._SubParsersAction, parent_parser: argparse.ArgumentParser) -> None:
@@ -157,7 +157,7 @@ def handle_approval_consume(args: argparse.Namespace) -> Dict[str, Any]:
     return resp.get("data", {})
 
 
-def handle_approval_approve(args: argparse.Namespace) -> Dict[str, Any]:
+def _handle_approval_decision_legacy(args: argparse.Namespace, cmd: str) -> Dict[str, Any]:
     client = MeshClient(home=args.home)
     payload = {
         "approval_id": args.approval_id,
@@ -168,23 +168,16 @@ def handle_approval_approve(args: argparse.Namespace) -> Dict[str, Any]:
         payload["human_confirmed"] = args.human_confirmed
         if getattr(args, "evidence_ref", None):
             payload["evidence_ref"] = args.evidence_ref
-    resp = client.execute_cmd(args, "approval.approve", payload)
+    resp = client.execute_cmd(args, cmd, payload)
     return resp.get("data", {})
+
+
+def handle_approval_approve(args: argparse.Namespace) -> Dict[str, Any]:
+    return _handle_approval_decision_legacy(args, "approval.approve")
 
 
 def handle_approval_reject(args: argparse.Namespace) -> Dict[str, Any]:
-    client = MeshClient(home=args.home)
-    payload = {
-        "approval_id": args.approval_id,
-        "op_hash": args.op_hash,
-        "note": getattr(args, "note", None),
-    }
-    if getattr(args, "human_confirmed", None) is not None:
-        payload["human_confirmed"] = args.human_confirmed
-        if getattr(args, "evidence_ref", None):
-            payload["evidence_ref"] = args.evidence_ref
-    resp = client.execute_cmd(args, "approval.reject", payload)
-    return resp.get("data", {})
+    return _handle_approval_decision_legacy(args, "approval.reject")
 
 
 def handle_approval_cancel(args: argparse.Namespace) -> Dict[str, Any]:
@@ -331,7 +324,3 @@ def handle_approval_request(args: argparse.Namespace) -> Dict[str, Any]:
     }
     resp = client.execute_cmd(args, "approval.request", payload)
     return resp.get("data", {})
-
-
-def handle_approval(verb: str, milestone: str) -> Dict[str, Any]:
-    raise NotImplementedInM1Error(verb, milestone)

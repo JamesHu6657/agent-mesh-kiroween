@@ -39,7 +39,6 @@ PERMISSION_MODES = ("supervised", "plan", "auto")
 DEFAULT_PERMISSION_MODE = "plan"
 STANDING_GRANT_CATEGORIES = ("permission_escalation", "retry_over_limit")
 COMPOUND_REQUEUE_OPS = ("task.reassign", "task.retry", "task.reject")
-INTERNAL_ONLY_APPROVAL_CATEGORIES = ("plan_dispatch", "step_dispatch")
 INTERNAL_STANDING_GRANT_OPS = ("task.assign", "task.create", "task.reassign", "task.retry", "task.reject")
 INTERNAL_AUTO_SWITCH_OPS = {
     "plan_dispatch": "plan.dispatch",
@@ -184,9 +183,6 @@ def resolve_agent_row_for_grant(
         if row is not None:
             return row
     return None
-
-
-_resolve_agent_row_for_grant = resolve_agent_row_for_grant
 
 
 def _validate_no_profile_broadening(

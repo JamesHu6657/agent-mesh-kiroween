@@ -4,11 +4,8 @@ import asyncio
 import ctypes
 import hashlib
 import json
-import logging
 import os
-import shutil
 import signal
-import socket
 import sqlite3
 import sys
 import threading
@@ -21,6 +18,7 @@ if sys.platform != "win32":
 else:
     fcntl = None  # type: ignore[assignment]
 
+import mesh
 import mesh.constants as c
 from mesh.platform import ipc, locks, perms
 from mesh.platform.fs import open_regular_nofollow
@@ -28,7 +26,6 @@ from mesh.core.logfile import append_line, escape_field
 from mesh.errors import DbIntegrityError, MeshError, SchemaTooNewError
 from mesh.core.auth import (
     classify_peer_run_session,
-    derive_user_keys,
     get_peer_credentials,
     parse_token_lookup,
     verify_token_hash,
@@ -56,8 +53,6 @@ from mesh.core.paths import (
 )
 from mesh.core.schema import CURRENT_SCHEMA_VERSION
 from mesh.daemon.handlers.base import Effect, HandlerContext, HandlerResult
-from mesh.daemon.handlers.top import handle_version, handle_whoami
-from mesh.daemon.handlers.daemon import handle_daemon_status, handle_daemon_stop
 from mesh.daemon.handlers.config import handle_config_get, handle_config_list, handle_config_set
 from mesh.daemon.handlers.agent import (
     handle_agent_create,
@@ -174,7 +169,6 @@ from mesh.daemon.handlers.run import (
     handle_workspace_prune,
     handle_workspace_delete,
     handle_workspace_show,
-    prepare_workspace_prune,
 )
 from mesh.daemon.scheduler import _sweep_error, reset_scheduler_errors, run_scheduler_tick, scheduler_errors_view
 from mesh.core.policy import parse_positive_int
@@ -197,9 +191,139 @@ OVERSIZE_DRAIN_S = 2.0
 
 def _redact_msg(text: str) -> str:
     """Full review: unexpected-error text is redacted like MeshError envelopes (§15.2)."""
-    from mesh.core.redact import redact
-
     return redact(text)
+
+
+def handle_whoami(ctx: HandlerContext) -> HandlerResult:
+    """Return principal details for the authenticated caller."""
+    data = {
+        "principal_id": ctx.principal["id"],
+        "kind": ctx.principal["kind"],
+        "name": ctx.principal["name"],
+        "via": ctx.via,
+    }
+    if "capabilities" in ctx.principal:
+        data["capabilities"] = ctx.principal["capabilities"]
+    return HandlerResult(data=data)
+
+
+def handle_version(ctx: HandlerContext) -> HandlerResult:
+    """Return Agent Mesh version."""
+    return HandlerResult(data={"version": mesh.__version__})
+
+
+def handle_daemon_status(ctx: HandlerContext, daemon_info: dict) -> HandlerResult:
+    """Return live status of meshd."""
+    return HandlerResult(data=daemon_info)
+
+
+def handle_daemon_stop(ctx: HandlerContext) -> HandlerResult:
+    """Stop meshd gracefully. User only."""
+    if ctx.actor_kind != "user":
+        raise MeshError(
+            code=c.CAPABILITY_MISSING,
+            exit_code=c.EXIT_FORBIDDEN,
+            message="Only the direct user principal can stop meshd",
+        )
+    ctx.effects.append(Effect(kind="stop_daemon"))
+    return HandlerResult(data={"status": "stopping", "message": "Daemon shutdown initiated"})
+
+
+_ADAPTER_HANDLERS: Dict[str, str] = {
+    "adapter.list": "handle_adapter_list",
+    "adapter.show": "handle_adapter_show",
+    "adapter.probe": "handle_adapter_probe",
+    "adapter.models": "handle_adapter_models",
+}
+
+_SYNC_HANDLERS: Dict[str, str] = {
+    "daemon.stop": "handle_daemon_stop",
+    "whoami": "handle_whoami",
+    "version": "handle_version",
+    "config.list": "handle_config_list",
+    "config.get": "handle_config_get",
+    "config.set": "handle_config_set",
+    "agent.create": "handle_agent_create",
+    "agent.update": "handle_agent_update",
+    "agent.show": "handle_agent_show",
+    "agent.list": "handle_agent_list",
+    "agent.disable": "handle_agent_disable",
+    "agent.enable": "handle_agent_enable",
+    "agent.token.issue": "handle_agent_token_issue",
+    "agent.token.list": "handle_agent_token_list",
+    "agent.token.revoke": "handle_agent_token_revoke",
+    "intake.submit": "handle_intake_submit",
+    "project.create": "handle_project_create",
+    "project.list": "handle_project_list",
+    "project.show": "handle_project_show",
+    "project.leads": "handle_project_leads",
+    "project.set_lead": "handle_project_set_lead",
+    "project.pause": "handle_project_pause",
+    "project.resume": "handle_project_resume",
+    "project.cancel": "handle_project_cancel",
+    "project.update": "handle_project_update",
+    "project.set_permission_mode": "handle_project_set_permission_mode",
+    "project.complete": "handle_project_complete",
+    "project.note": "handle_project_note",
+    "project.deliver": "handle_project_deliver",
+    "project.diff": "handle_project_diff",
+    "inbox.list": "handle_inbox_list",
+    "inbox.ack": "handle_inbox_ack",
+    "event.list": "handle_event_list",
+    "approval.request": "handle_approval_request",
+    "approval.approve": "handle_approval_approve",
+    "approval.reject": "handle_approval_reject",
+    "approval.decide": "handle_approval_decide",
+    "approval.cancel": "handle_approval_cancel",
+    "approval.check": "handle_approval_check",
+    "approval.consume": "handle_approval_consume",
+    "approval.show": "handle_approval_show",
+    "approval.list": "handle_approval_list",
+    "task.create": "handle_task_create",
+    "task.assign": "handle_task_assign",
+    "task.reassign": "handle_task_reassign",
+    "task.retry": "handle_task_retry",
+    "task.escalate": "handle_task_escalate",
+    "task.show": "handle_task_show",
+    "task.log": "handle_task_log",
+    "task.diff": "handle_task_diff",
+    "run.list": "handle_run_list",
+    "run.show": "handle_run_show",
+    "run.log": "handle_run_log",
+    "run.activity": "handle_run_activity",
+    "run.release": "handle_run_release",
+    "workspace.list": "handle_workspace_list",
+    "workspace.show": "handle_workspace_show",
+    "workspace.prune": "handle_workspace_prune",
+    "workspace.delete": "handle_workspace_delete",
+    "task.list": "handle_task_list",
+    "task.cancel": "handle_task_cancel",
+    "task.close": "handle_task_close",
+    "task.start": "handle_task_start",
+    "task.heartbeat": "handle_task_heartbeat",
+    "task.progress": "handle_task_progress",
+    "task.submit": "handle_task_submit",
+    "task.fail": "handle_task_fail",
+    "task.accept": "handle_task_accept",
+    "task.reject": "handle_task_reject",
+    "dep.add": "handle_dep_add",
+    "dep.remove": "handle_dep_remove",
+    "dep.list": "handle_dep_list",
+    "audit.verify": "handle_audit_verify",
+    "chat.send": "handle_chat_send",
+    "chat.list": "handle_chat_list",
+    "chat.reply": "handle_chat_reply",
+    "chat.queue_cancel": "handle_chat_queue_cancel",
+    "chat.queue_edit": "handle_chat_queue_edit",
+    "lead.interrupt": "handle_lead_interrupt",
+    "plan.propose": "handle_plan_propose",
+    "plan.dispatch": "handle_plan_dispatch",
+    "plan.cancel": "handle_plan_cancel",
+    "plan.list": "handle_plan_list",
+    "plan.show": "handle_plan_show",
+    "grant.list": "handle_grant_list",
+    "grant.revoke": "handle_grant_revoke",
+}
 
 def _conn_limits() -> Tuple[int, float]:
     """(max connections, initial read timeout); tests may lower them (MESH_TESTING only)."""
@@ -284,10 +408,10 @@ _NON_MUTATING_CMDS = frozenset({
     "project.list", "project.show", "project.diff", "project.leads", "project.wait",
     "task.list", "task.show", "task.log", "task.diff", "task.wait", "dep.list",
     "inbox.list", "inbox.wait",
-    "run.list", "run.show", "run.log", "run.activity", "run.attach_info",
+    "run.list", "run.show", "run.log", "run.activity",
     "workspace.list", "workspace.show",
     "approval.list", "approval.show", "approval.check",
-    "event.list", "event.tail", "audit.verify", "doctor",
+    "event.list", "event.tail", "audit.verify",
     "chat.list", "plan.list", "plan.show", "grant.list",
 })
 
@@ -2597,385 +2721,208 @@ class DaemonServer:
                 await run_handlers.prepare_diff_command(ctx)
 
             # Transaction execution
-            if True:
-                self.db_conn.execute("BEGIN IMMEDIATE;")
-                if (
-                    cmd in ("task.start", "task.submit", "task.close", "run.log", "task.log", "run.activity", "task.diff", "project.diff")
-                    or (cmd == "workspace.prune" and dry_run)
-                    or cmd in ADAPTER_CMDS
-                ):
-                    recheck_tx_credential_and_authz(ctx)
+            self.db_conn.execute("BEGIN IMMEDIATE;")
+            if (
+                cmd in ("task.start", "task.submit", "task.close", "run.log", "task.log", "run.activity", "task.diff", "project.diff")
+                or (cmd == "workspace.prune" and dry_run)
+                or cmd in ADAPTER_CMDS
+            ):
+                recheck_tx_credential_and_authz(ctx)
 
-                # Linear full review B1: the cache was read before the awaits above
-                # (workspace/git preparation); an identical keyed request may have finished
-                # meanwhile. Re-read it under the write lock and replay it, so overlapping
-                # retries get the original response instead of INVALID_TRANSITION.
-                if idempotency_key and not dry_run and cmd not in _NON_MUTATING_CMDS:
-                    irow = _lookup_live_idempotency(self.db_conn, idem_pid, idempotency_key)
-                    if irow:
-                        self.db_conn.execute("ROLLBACK;")
-                        if irow["request_hash"] == req_hash or _start_replay_ok(
-                                cmd, args, req.get("approval"), idempotency_key,
-                                irow["request_hash"], irow["response_json"],
-                                via=via, user_statement=req.get("user_statement"),
-                                evidence_ref=ev_ref, if_version=top_if_version):
-                            stored_envelope = json.loads(irow["response_json"])
-                            r_proj, r_task = _resolve_idempotency_scope(self.db_conn, cmd, args, stored_envelope)
-                            check_authz(
-                                self.db_conn,
-                                cmd,
-                                principal,
-                                actor_kind,
-                                via,
-                                project_id=r_proj,
-                                task_id=r_task,
-                                relayed_by=principal["name"] if via == "relayed" else None,
-                                resource_resolved=(r_proj is not None or r_task is not None),
-                            )
-                            check_approval_replay_authz(
-                                self.db_conn, cmd, principal, actor_kind, via, args, stored_envelope
-                            )
-                            stored_envelope["idempotent_replay"] = True
-                            writer.write((json.dumps(stored_envelope) + "\n").encode("utf-8"))
-                            await writer.drain()
-                            exit_code = irow["exit_code"]
-                            return
-                        raise MeshError(
-                            code=c.IDEMPOTENCY_KEY_REUSED,
-                            exit_code=c.EXIT_CONFLICT,
-                            message=f"Idempotency key '{idempotency_key}' reused with different request parameters",
+            # Linear full review B1: the cache was read before the awaits above
+            # (workspace/git preparation); an identical keyed request may have finished
+            # meanwhile. Re-read it under the write lock and replay it, so overlapping
+            # retries get the original response instead of INVALID_TRANSITION.
+            if idempotency_key and not dry_run and cmd not in _NON_MUTATING_CMDS:
+                irow = _lookup_live_idempotency(self.db_conn, idem_pid, idempotency_key)
+                if irow:
+                    self.db_conn.execute("ROLLBACK;")
+                    if irow["request_hash"] == req_hash or _start_replay_ok(
+                            cmd, args, req.get("approval"), idempotency_key,
+                            irow["request_hash"], irow["response_json"],
+                            via=via, user_statement=req.get("user_statement"),
+                            evidence_ref=ev_ref, if_version=top_if_version):
+                        stored_envelope = json.loads(irow["response_json"])
+                        r_proj, r_task = _resolve_idempotency_scope(self.db_conn, cmd, args, stored_envelope)
+                        check_authz(
+                            self.db_conn,
+                            cmd,
+                            principal,
+                            actor_kind,
+                            via,
+                            project_id=r_proj,
+                            task_id=r_task,
+                            relayed_by=principal["name"] if via == "relayed" else None,
+                            resource_resolved=(r_proj is not None or r_task is not None),
                         )
-                    r_idem = find_ws_reserved_idempotency(self.db_conn, idem_pid, idempotency_key)
-                    if r_idem:
-                        self.db_conn.execute("ROLLBACK;")
-                        if r_idem.get("request_hash") == req_hash:
-                            raise MeshError(
-                                code=c.CONCURRENCY_LIMIT,
-                                exit_code=c.EXIT_BUSY,
-                                message=(
-                                    f"Operation '{r_idem.get('cmd') or cmd}' with idempotency key "
-                                    f"'{idempotency_key}' is already in progress"
-                                ),
-                                details={
-                                    "idempotency_key": idempotency_key,
-                                    "reservation": r_idem.get("reservation_key"),
-                                },
-                            )
-                        raise MeshError(
-                            code=c.IDEMPOTENCY_KEY_REUSED,
-                            exit_code=c.EXIT_CONFLICT,
-                            message=f"Idempotency key '{idempotency_key}' reused with different request parameters",
+                        check_approval_replay_authz(
+                            self.db_conn, cmd, principal, actor_kind, via, args, stored_envelope
                         )
-                    if replay_only:
-                        self.db_conn.execute("ROLLBACK;")
-                        raise MeshError(
-                            code=c.INVALID_ARGUMENT,
-                            exit_code=c.EXIT_USAGE,
-                            message="No matching idempotent execution found for replay_only request",
-                            details={"param": "idempotency_key", "reason": "replay_only_miss"},
-                        )
-
-                # Dispatch
-                res: HandlerResult
-                if cmd == "daemon.status":
-                    daemon_info = {
-                        "status": "running",
-                        "pid": os.getpid(),
-                        "uptime_s": int(time.time() - self.start_time),
-                        "boot_id": self.boot_id,
-                        "testing_mode": self.testing_mode,
-                        "active_runs": len(self.active_runs),
-                        "active_streams": self.active_streams,
-                        "active_waits": self.active_waits,
-                        "kill_failed_runs": _kill_failed_runs(),
-                        "scheduler": scheduler_errors_view(),
-                    }
-                    if sys.platform == "win32":
-                        daemon_info["home"] = self.home
-                    res = handle_daemon_status(ctx, daemon_info)
-                elif cmd == "daemon.stop":
-                    res = handle_daemon_stop(ctx)
-                elif cmd == "whoami":
-                    res = handle_whoami(ctx)
-                elif cmd == "version":
-                    res = handle_version(ctx)
-                elif cmd == "config.list":
-                    res = handle_config_list(ctx)
-                elif cmd == "config.get":
-                    res = handle_config_get(ctx)
-                elif cmd == "config.set":
-                    res = handle_config_set(ctx)
-                elif cmd == "agent.create":
-                    res = handle_agent_create(ctx)
-                elif cmd == "agent.update":
-                    res = handle_agent_update(ctx)
-                elif cmd == "agent.show":
-                    res = handle_agent_show(ctx)
-                elif cmd == "agent.list":
-                    res = handle_agent_list(ctx)
-                elif cmd == "agent.disable":
-                    res = handle_agent_disable(ctx)
-                elif cmd == "agent.enable":
-                    res = handle_agent_enable(ctx)
-                elif cmd == "agent.token.issue":
-                    res = handle_agent_token_issue(ctx)
-                elif cmd == "agent.token.list":
-                    res = handle_agent_token_list(ctx)
-                elif cmd == "agent.token.revoke":
-                    res = handle_agent_token_revoke(ctx)
-                elif cmd == "adapter.list":
-                    res = handle_adapter_list(ctx, self.testing_mode)
-                elif cmd == "adapter.show":
-                    res = handle_adapter_show(ctx, self.testing_mode)
-                elif cmd == "adapter.probe":
-                    res = handle_adapter_probe(ctx, self.testing_mode)
-                elif cmd == "adapter.models":
-                    res = handle_adapter_models(ctx, self.testing_mode)
-                elif cmd == "intake.submit":
-                    res = handle_intake_submit(ctx)
-                elif cmd == "project.create":
-                    res = handle_project_create(ctx)
-                elif cmd == "project.list":
-                    res = handle_project_list(ctx)
-                elif cmd == "project.show":
-                    res = handle_project_show(ctx)
-                elif cmd == "project.leads":
-                    res = handle_project_leads(ctx)
-                elif cmd == "project.set_lead":
-                    res = handle_project_set_lead(ctx)
-                elif cmd == "project.pause":
-                    res = handle_project_pause(ctx)
-                elif cmd == "project.resume":
-                    res = handle_project_resume(ctx)
-                elif cmd == "project.cancel":
-                    res = handle_project_cancel(ctx)
-                elif cmd == "project.update":
-                    res = handle_project_update(ctx)
-                elif cmd == "project.set_permission_mode":
-                    res = handle_project_set_permission_mode(ctx)
-                elif cmd == "project.complete":
-                    res = handle_project_complete(ctx)
-                elif cmd == "project.note":
-                    res = handle_project_note(ctx)
-                elif cmd == "project.deliver":
-                    res = handle_project_deliver(ctx)
-                elif cmd == "project.diff":
-                    res = handle_project_diff(ctx)
-                elif cmd == "inbox.list":
-                    res = handle_inbox_list(ctx)
-                elif cmd == "inbox.ack":
-                    res = handle_inbox_ack(ctx)
-                elif cmd == "event.list":
-                    res = handle_event_list(ctx)
-                elif cmd == "approval.request":
-                    res = handle_approval_request(ctx)
-                elif cmd == "approval.approve":
-                    res = handle_approval_approve(ctx)
-                elif cmd == "approval.reject":
-                    res = handle_approval_reject(ctx)
-                elif cmd == "approval.decide":
-                    res = handle_approval_decide(ctx)
-                elif cmd == "approval.cancel":
-                    res = handle_approval_cancel(ctx)
-                elif cmd == "approval.check":
-                    res = handle_approval_check(ctx)
-                elif cmd == "approval.consume":
-                    res = handle_approval_consume(ctx)
-                elif cmd == "approval.show":
-                    res = handle_approval_show(ctx)
-                elif cmd == "approval.list":
-                    res = handle_approval_list(ctx)
-                elif cmd == "task.create":
-                    res = handle_task_create(ctx)
-                elif cmd == "task.assign":
-                    res = handle_task_assign(ctx)
-                elif cmd == "task.reassign":
-                    res = handle_task_reassign(ctx)
-                elif cmd == "task.retry":
-                    res = handle_task_retry(ctx)
-                elif cmd == "task.escalate":
-                    res = handle_task_escalate(ctx)
-                elif cmd == "task.show":
-                    res = handle_task_show(ctx)
-                elif cmd == "task.log":
-                    res = handle_task_log(ctx)
-                elif cmd == "task.diff":
-                    res = handle_task_diff(ctx)
-                elif cmd == "run.list":
-                    res = handle_run_list(ctx)
-                elif cmd == "run.show":
-                    res = handle_run_show(ctx)
-                elif cmd == "run.log":
-                    res = handle_run_log(ctx)
-                elif cmd == "run.activity":
-                    res = handle_run_activity(ctx)
-                elif cmd == "run.release":
-                    res = handle_run_release(ctx)
-                elif cmd == "workspace.list":
-                    res = handle_workspace_list(ctx)
-                elif cmd == "workspace.show":
-                    res = handle_workspace_show(ctx)
-                elif cmd == "workspace.prune":
-                    res = handle_workspace_prune(ctx)
-                elif cmd == "workspace.delete":
-                    res = handle_workspace_delete(ctx)
-                elif cmd == "task.list":
-                    res = handle_task_list(ctx)
-                elif cmd == "task.cancel":
-                    res = handle_task_cancel(ctx)
-                elif cmd == "task.close":
-                    res = handle_task_close(ctx)
-                elif cmd == "task.start":
-                    res = handle_task_start(ctx)
-                elif cmd == "task.heartbeat":
-                    res = handle_task_heartbeat(ctx)
-                elif cmd == "task.progress":
-                    res = handle_task_progress(ctx)
-                elif cmd == "task.submit":
-                    res = handle_task_submit(ctx)
-                elif cmd == "task.fail":
-                    res = handle_task_fail(ctx)
-                elif cmd == "task.accept":
-                    res = handle_task_accept(ctx)
-                elif cmd == "task.reject":
-                    res = handle_task_reject(ctx)
-                elif cmd == "dep.add":
-                    res = handle_dep_add(ctx)
-                elif cmd == "dep.remove":
-                    res = handle_dep_remove(ctx)
-                elif cmd == "dep.list":
-                    res = handle_dep_list(ctx)
-                elif cmd == "audit.verify":
-                    res = handle_audit_verify(ctx)
-                elif cmd == "chat.send":
-                    res = handle_chat_send(ctx)
-                elif cmd == "chat.list":
-                    res = handle_chat_list(ctx)
-                elif cmd == "chat.reply":
-                    res = handle_chat_reply(ctx)
-                elif cmd == "chat.queue_cancel":
-                    res = handle_chat_queue_cancel(ctx)
-                elif cmd == "chat.queue_edit":
-                    res = handle_chat_queue_edit(ctx)
-                elif cmd == "lead.interrupt":
-                    res = handle_lead_interrupt(ctx)
-                elif cmd == "plan.propose":
-                    res = handle_plan_propose(ctx)
-                elif cmd == "plan.dispatch":
-                    res = handle_plan_dispatch(ctx)
-                elif cmd == "plan.cancel":
-                    res = handle_plan_cancel(ctx)
-                elif cmd == "plan.list":
-                    res = handle_plan_list(ctx)
-                elif cmd == "plan.show":
-                    res = handle_plan_show(ctx)
-                elif cmd == "grant.list":
-                    res = handle_grant_list(ctx)
-                elif cmd == "grant.revoke":
-                    res = handle_grant_revoke(ctx)
-                elif cmd in PLANNED_COMMAND_MILESTONES:
-                    ms = PLANNED_COMMAND_MILESTONES[cmd]
-                    details = {"cmd": cmd}
-                    if ms is not None:
-                        details["milestone"] = ms
+                        stored_envelope["idempotent_replay"] = True
+                        writer.write((json.dumps(stored_envelope) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        exit_code = irow["exit_code"]
+                        return
                     raise MeshError(
-                        code=c.NOT_IMPLEMENTED_IN_M1,
-                        exit_code=c.EXIT_USAGE,
-                        message=f"Command '{cmd}' is not available in this version of Agent Mesh",
-                        details=details,
+                        code=c.IDEMPOTENCY_KEY_REUSED,
+                        exit_code=c.EXIT_CONFLICT,
+                        message=f"Idempotency key '{idempotency_key}' reused with different request parameters",
                     )
-                else:
+                r_idem = find_ws_reserved_idempotency(self.db_conn, idem_pid, idempotency_key)
+                if r_idem:
+                    self.db_conn.execute("ROLLBACK;")
+                    if r_idem.get("request_hash") == req_hash:
+                        raise MeshError(
+                            code=c.CONCURRENCY_LIMIT,
+                            exit_code=c.EXIT_BUSY,
+                            message=(
+                                f"Operation '{r_idem.get('cmd') or cmd}' with idempotency key "
+                                f"'{idempotency_key}' is already in progress"
+                            ),
+                            details={
+                                "idempotency_key": idempotency_key,
+                                "reservation": r_idem.get("reservation_key"),
+                            },
+                        )
+                    raise MeshError(
+                        code=c.IDEMPOTENCY_KEY_REUSED,
+                        exit_code=c.EXIT_CONFLICT,
+                        message=f"Idempotency key '{idempotency_key}' reused with different request parameters",
+                    )
+                if replay_only:
+                    self.db_conn.execute("ROLLBACK;")
                     raise MeshError(
                         code=c.INVALID_ARGUMENT,
                         exit_code=c.EXIT_USAGE,
-                        message=f"Unknown command: '{cmd}'",
-                        details={"cmd": cmd},
+                        message="No matching idempotent execution found for replay_only request",
+                        details={"param": "idempotency_key", "reason": "replay_only_miss"},
                     )
 
-                exit_code = res.exit_code
+            # Dispatch
+            res: HandlerResult
+            if cmd == "daemon.status":
+                daemon_info = {
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "uptime_s": int(time.time() - self.start_time),
+                    "boot_id": self.boot_id,
+                    "testing_mode": self.testing_mode,
+                    "active_runs": len(self.active_runs),
+                    "active_streams": self.active_streams,
+                    "active_waits": self.active_waits,
+                    "kill_failed_runs": _kill_failed_runs(),
+                    "scheduler": scheduler_errors_view(),
+                }
+                if sys.platform == "win32":
+                    daemon_info["home"] = self.home
+                res = handle_daemon_status(ctx, daemon_info)
+            elif cmd in _ADAPTER_HANDLERS:
+                res = globals()[_ADAPTER_HANDLERS[cmd]](ctx, self.testing_mode)
+            elif cmd in _SYNC_HANDLERS:
+                res = globals()[_SYNC_HANDLERS[cmd]](ctx)
+            elif cmd in PLANNED_COMMAND_MILESTONES:
+                ms = PLANNED_COMMAND_MILESTONES[cmd]
+                details = {"cmd": cmd}
+                if ms is not None:
+                    details["milestone"] = ms
+                raise MeshError(
+                    code=c.NOT_IMPLEMENTED_IN_M1,
+                    exit_code=c.EXIT_USAGE,
+                    message=f"Command '{cmd}' is not available in this version of Agent Mesh",
+                    details=details,
+                )
+            else:
+                raise MeshError(
+                    code=c.INVALID_ARGUMENT,
+                    exit_code=c.EXIT_USAGE,
+                    message=f"Unknown command: '{cmd}'",
+                    details={"cmd": cmd},
+                )
 
-                if dry_run:
-                    self.db_conn.execute("ROLLBACK;")
-                    envelope = {
-                        "ok": True,
-                        "data": {
-                            "would": {
-                                "transitions": res.transitions,
-                                "events": res.events,
-                                "effects": [eff.kind for eff in ctx.effects],
-                            }
-                        },
-                        "warnings": res.warnings,
-                        "request_id": request_id,
-                        "idempotent_replay": False,
-                        "dry_run": True,
-                        "exit_code": exit_code,
-                    }
-                else:
-                    # Store idempotency if key provided and exit code not in (1, 7, 10). The one
-                    # exit-1 exception (plan §13.4): a post-commit reconcile failure below rewrites
-                    # this row with its error envelope in a separate tx, because the command is
-                    # already committed and must never run again.
-                    envelope = {
-                        "ok": True,
-                        "data": res.data,
-                        "warnings": res.warnings,
-                        "request_id": request_id,
-                        "idempotent_replay": False,
-                        "dry_run": False,
-                        "exit_code": exit_code,
-                    }
-                    idem_stored = False
-                    if idempotency_key and cmd not in _NON_MUTATING_CMDS and exit_code not in (c.EXIT_INTERNAL, c.EXIT_APPROVAL_REQUIRED, c.EXIT_DAEMON_UNAVAILABLE):
-                        _store_idempotency_row(
-                            self.db_conn,
-                            idem_pid,
-                            idempotency_key,
-                            cmd,
-                            req_hash,
-                            json.dumps(_idempotency_record(cmd, envelope)),
-                            exit_code,
+            exit_code = res.exit_code
+
+            if dry_run:
+                self.db_conn.execute("ROLLBACK;")
+                envelope = {
+                    "ok": True,
+                    "data": {
+                        "would": {
+                            "transitions": res.transitions,
+                            "events": res.events,
+                            "effects": [eff.kind for eff in ctx.effects],
+                        }
+                    },
+                    "warnings": res.warnings,
+                    "request_id": request_id,
+                    "idempotent_replay": False,
+                    "dry_run": True,
+                    "exit_code": exit_code,
+                }
+            else:
+                # Store idempotency if key provided and exit code not in (1, 7, 10). The one
+                # exit-1 exception (plan §13.4): a post-commit reconcile failure below rewrites
+                # this row with its error envelope in a separate tx, because the command is
+                # already committed and must never run again.
+                envelope = {
+                    "ok": True,
+                    "data": res.data,
+                    "warnings": res.warnings,
+                    "request_id": request_id,
+                    "idempotent_replay": False,
+                    "dry_run": False,
+                    "exit_code": exit_code,
+                }
+                idem_stored = False
+                if idempotency_key and cmd not in _NON_MUTATING_CMDS and exit_code not in (c.EXIT_INTERNAL, c.EXIT_APPROVAL_REQUIRED, c.EXIT_DAEMON_UNAVAILABLE):
+                    _store_idempotency_row(
+                        self.db_conn,
+                        idem_pid,
+                        idempotency_key,
+                        cmd,
+                        req_hash,
+                        json.dumps(_idempotency_record(cmd, envelope)),
+                        exit_code,
+                    )
+                    idem_stored = True
+
+                self.db_conn.execute("COMMIT;")
+                for fut in self.execute_effects(ctx.effects):
+                    try:
+                        await asyncio.shield(fut)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        ctx._committed_side_effect = True  # type: ignore[attr-defined]
+                        err = exc if isinstance(exc, MeshError) else MeshError(
+                            code=c.INTERNAL_ERROR,
+                            exit_code=c.EXIT_INTERNAL,
+                            message=_redact_msg(f"Post-commit reconcile failed: {exc}"),
+                            details={
+                                "reason": "reconcile_failed",
+                                "committed": True,
+                                "hint": ("the command is committed; do not retry with a new key; "
+                                         "the task is reconciled at the next meshd start"),
+                            },
                         )
-                        idem_stored = True
-
-                    self.db_conn.execute("COMMIT;")
-                    for fut in self.execute_effects(ctx.effects):
-                        try:
-                            await asyncio.shield(fut)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            ctx._committed_side_effect = True  # type: ignore[attr-defined]
-                            err = exc if isinstance(exc, MeshError) else MeshError(
-                                code=c.INTERNAL_ERROR,
-                                exit_code=c.EXIT_INTERNAL,
-                                message=_redact_msg(f"Post-commit reconcile failed: {exc}"),
-                                details={
-                                    "reason": "reconcile_failed",
-                                    "committed": True,
-                                    "hint": ("the command is committed; do not retry with a new key; "
-                                             "the task is reconciled at the next meshd start"),
-                                },
+                        # Devin full-review P2-2: the keyed request is committed, so its
+                        # replay must return this same error, not the ok stored above.
+                        if idem_stored:
+                            self._rewrite_idempotency_response(
+                                idem_pid, idempotency_key, cmd,
+                                err.to_envelope(request_id=request_id), err.exit_code,
                             )
-                            # Devin full-review P2-2: the keyed request is committed, so its
-                            # replay must return this same error, not the ok stored above.
-                            if idem_stored:
-                                self._rewrite_idempotency_response(
-                                    idem_pid, idempotency_key, cmd,
-                                    err.to_envelope(request_id=request_id), err.exit_code,
-                                )
-                            if err is exc:
-                                raise
-                            raise err from exc
+                        if err is exc:
+                            raise
+                        raise err from exc
+                await self.notify_waiters()
+                if not dry_run and exit_code == 0 and not getattr(self, "_stopping", False):
+                    try:
+                        run_scheduler_tick(self.db_conn, self.home, testing_mode=self.testing_mode)
+                    except Exception as e:
+                        _sweep_error(self.home, "tick_post_commit", e)
+                    self.start_queued_lead_merges()
+                    self.wake_scheduler()
                     await self.notify_waiters()
-                    if not dry_run and exit_code == 0 and not getattr(self, "_stopping", False):
-                        try:
-                            run_scheduler_tick(self.db_conn, self.home, testing_mode=self.testing_mode)
-                        except Exception as e:
-                            _sweep_error(self.home, "tick_post_commit", e)
-                        self.start_queued_lead_merges()
-                        self.wake_scheduler()
-                        await self.notify_waiters()
 
             writer.write((json.dumps(envelope) + "\n").encode("utf-8"))
             await writer.drain()

@@ -232,20 +232,6 @@ def compute_lead_workspace_path(workspaces_root: str, project_id: str, agent_id:
     return lead_dir
 
 
-def ensure_lead_dir(conn: sqlite3.Connection, home: str, project_id: str, agent_id: str) -> Optional[str]:
-    """Create the lead dir (0700) at P1 and at set-lead (plan §10.1, m1c Q6).
-
-    Idempotent; a failure is returned as None so the caller's state change is not
-    blocked by a filesystem problem (the dir is re-created on the next set-lead).
-    """
-    path = compute_lead_workspace_path(get_workspaces_root(conn, home), project_id, agent_id)
-    try:
-        ensure_workspace_dir(path)
-    except OSError:
-        return None
-    return path
-
-
 def _ensure_private_dir(path: str, label: str) -> None:
     from mesh.core.paths import resolve_trusted_path
     from mesh.platform import perms
@@ -299,7 +285,6 @@ def ensure_run_dir(path: str) -> None:
 # transaction (review m2-r3 finding 5):
 #   - plan_code_workspace(conn, home, task): DB reads only, on the loop thread;
 #   - run_code_workspace_plan(plan): git only (no DB), run in a worker thread.
-# prepare_code_workspace(conn, task, project) runs both in the calling thread.
 # Every git call goes through gitops.run_git (A6), which registers the child
 # (children.run_registered: thread-safe, inside the spawn window).
 # Nothing here removes a branch or a worktree (§10.7).
@@ -393,15 +378,6 @@ def _existing_worktree_branch(plan: Mapping[str, Any], path: str) -> Optional[st
     cp = _git(plan, "rev-parse --symbolic-full-name HEAD", ["rev-parse", "--symbolic-full-name", "HEAD"], path)
     full = (cp.stdout or "").strip()
     return full[len("refs/heads/"):] if full.startswith("refs/heads/") else full
-
-
-def _common_dir(plan: Mapping[str, Any], path: str) -> Optional[str]:
-    """The canonical git common directory of the repo or worktree at ``path``."""
-    cp = _git(plan, "rev-parse --git-common-dir", ["rev-parse", "--git-common-dir"], path)
-    out = (cp.stdout or "").strip()
-    if cp.returncode != 0 or not out:
-        return None
-    return os.path.realpath(os.path.join(path, out))
 
 
 def _reuse(plan: Mapping[str, Any], path: str, branch: str, alt_branch: Optional[str] = None) -> str:
@@ -597,17 +573,3 @@ def _makedirs_parent(plan: Mapping[str, Any], path: str) -> None:
         raise _fail(f"cannot create {parent}: {e}", plan, step="mkdir", error=str(e))
     if resolve_trusted_path(clean_path) is None:
         raise _fail(f"workspace path '{path}' contains a symlink", plan, step="mkdir", reason="symlink")
-
-
-def prepare_code_workspace(
-    conn: sqlite3.Connection, task: Mapping[str, Any], project: Mapping[str, Any], home: str = ""
-) -> Optional[Dict[str, Any]]:
-    """Plan + run in the calling thread (tests and callers already off the loop).
-
-    None for a general task. Raises WorkspaceError for a code task that cannot get
-    its worktree. The daemon paths split this: plan on the loop, run in a thread.
-    """
-    plan = plan_code_workspace(conn, home, task, project)
-    if plan is None:
-        return None
-    return run_code_workspace_plan(plan)
