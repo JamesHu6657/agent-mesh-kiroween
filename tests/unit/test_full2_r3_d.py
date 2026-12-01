@@ -47,24 +47,10 @@ from mesh.daemon.merge import reviewed_head
 from mesh.errors import MeshError
 from mesh.platform import proc as plat_proc
 from tests.gitfixture import GitFixture
+from tests.helpers import wait_until as _wait_until
+from tests.unit.test_full2_r2_d import _LeftoversGitTestBase, _kill_proc
 
 MESH_PROC_LOCK = "shared"
-
-
-def _wait_until(pred, timeout: float = 10.0, step: float = 0.02) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return bool(pred())
-
-
-def _kill_proc(pid: int, starttime: int) -> None:
-    try:
-        plat_proc.kill_if_same(pid, int(starttime))
-    except OSError:
-        pass
 
 
 def _seed_lead_db(tmp_dir: str):
@@ -588,114 +574,21 @@ class TestP2_9AndP1_12EventHandler(unittest.TestCase):
         self.assertEqual((cm_lim.exception.exit_code, cm_lim.exception.code), (c.EXIT_USAGE, c.INVALID_ARGUMENT))
 
 
-class TestP2_5SupervisorLeaseAndLeftoversGitRefresh(unittest.TestCase):
+class TestP2_5SupervisorLeaseAndLeftoversGitRefresh(_LeftoversGitTestBase):
     """P2-5: _watch_task_run renews lease while waiting on _submit_git_state, and refreshes deliverable.git after leftovers die."""
 
-    def setUp(self) -> None:
-        self.fixture = GitFixture()
-        self.addCleanup(self.fixture.cleanup)
-        self.repo = self.fixture.make_k0("P25")
-        self.base = self.fixture.head(self.repo, "main")
-
-        self.home = self.fixture.path("home")
-        for sub in ("workspaces", "run", "runs", "logs", "merges"):
-            os.makedirs(os.path.join(self.home, sub), mode=0o700, exist_ok=True)
-        self.conn = init_db(os.path.join(self.home, "mesh.db"))
-        self.addCleanup(self.conn.close)
-
-        self.project_id = "prj_p25"
-        self.task_id = "tsk_p25"
-        self.run_id = f"run_p25_{os.getpid()}"
-        self.branch = f"mesh/{self.project_id}/{self.task_id}"
-        self.ws_root = os.path.join(self.home, "workspaces")
-        repos.setup_integration(self.repo, self.project_id, self.base, self.ws_root)
-        self.integ_branch = repos.integration_branch_name(self.project_id)
-
-        self.ws_path = os.path.join(self.ws_root, self.project_id, "tasks", self.task_id)
-        os.makedirs(os.path.dirname(self.ws_path), mode=0o700, exist_ok=True)
-        self.fixture.git(self.repo, "worktree", "add", "-b", self.branch, self.ws_path, self.base)
-        with open(os.path.join(self.ws_path, "f1.txt"), "w", encoding="utf-8") as f:
-            f.write("initial work\n")
-        self.fixture.git(self.ws_path, "add", "f1.txt")
-        self.fixture.git(self.ws_path, "commit", "-q", "-m", "initial commit")
-        self.first_head = self.fixture.head(self.ws_path)
-
-        self.run_dir = os.path.join(self.home, "runs", self.run_id)
-        os.makedirs(self.run_dir, mode=0o700, exist_ok=True)
-        self._reset_supervisor_state()
-        self.addCleanup(self._reset_supervisor_state)
-
-    def _reset_supervisor_state(self) -> None:
-        terminate._active.clear()
-        supervisor._CLEAR.clear()
-        with supervisor._WS_PREP_LOCK:
-            supervisor._GIT_INFO.clear()
-        supervisor._SEEN.clear()
-        supervisor._SEEN_UNUSABLE.clear()
-        supervisor._SEEN_HOLD_TOKEN.clear()
-        supervisor._SEEN_MARKER.clear()
-        supervisor._SEEN_SIG.clear()
-        supervisor._SEEN_PERSISTED.clear()
-        supervisor._SEEN_REASON.clear()
-        supervisor._SEEN_EVENT_PENDING.clear()
-        supervisor._SEEN_EVENT_DONE.clear()
-        supervisor._CLOSE_REFUSED_LOGGED.clear()
-        supervisor._SPAWN_ABORTS.clear()
-        supervisor._WRAPPERS.clear()
+    _repo_name = "P25"
+    _project_id = "prj_p25"
+    _task_id = "tsk_p25"
+    _run_prefix = "run_p25_"
+    _proj_title = "P25"
+    _task_title = "T25"
+    _work_file = "f1.txt"
+    _work_content = "initial work\n"
+    _work_msg = "initial commit"
 
     def _seed_code_run(self) -> tuple[int, int]:
-        wp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
-        wpid = wp.pid
-        wst = int(get_proc_stat(wpid)["starttime"])
-        wp.kill()
-        wp.wait(timeout=5)
-        self.addCleanup(_kill_proc, wpid, wst)
-
-        now = now_iso_utc()
-        with transaction(self.conn):
-            self.conn.execute("INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);", (now,))
-            self.conn.execute("INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_1', 'agent', 'ag1', ?);", (now,))
-            self.conn.execute(
-                "INSERT INTO agents (id, adapter, delivery, max_concurrency, created_at, updated_at) "
-                "VALUES ('agt_1', 'fake', 'launch', 1, ?, ?);",
-                (now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, base_commit, "
-                "integration_branch, created_by, created_via, created_at, updated_at) "
-                "VALUES (?, 'P25', 'g', 'active', ?, 'main', ?, ?, 'usr_1', 'direct', ?, ?);",
-                (self.project_id, self.repo, self.base, self.integ_branch, now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO tasks (id, project_id, title, spec, kind, status, assignee_agent_id, profile, "
-                "workspace_path, branch, base_commit, timeout_s, max_attempts, attempt, created_by, "
-                "created_at, updated_at) "
-                "VALUES (?, ?, 'T25', 'spec', 'code', 'running', 'agt_1', 'edit', ?, ?, ?, 600, 1, 1, 'usr_1', ?, ?);",
-                (self.task_id, self.project_id, self.ws_path, self.branch, self.base, now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO runs (id, kind, task_id, project_id, agent_id, attempt, fence, adapter, status, "
-                "boot_id, wrapper_pid, pgid, proc_starttime, run_dir, started_at) "
-                "VALUES (?, 'task', ?, ?, 'agt_1', 1, 1, 'fake', 'running', 'boot_1', ?, ?, ?, ?, ?);",
-                (self.run_id, self.task_id, self.project_id, wpid, wpid, wst, self.run_dir, now),
-            )
-            self.conn.execute(
-                "INSERT INTO leases (key, run_id, holder_kind, holder, agent_id, fence, acquired_at, "
-                "expires_at, heartbeat_at) VALUES (?, ?, 'meshd', 'boot_1', 'agt_1', 1, ?, ?, ?);",
-                (f"task:{self.task_id}", self.run_id, now, now_iso_utc(time.time() + 3600), now),
-            )
-            self.conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value_json, updated_at, updated_by) "
-                "VALUES ('kill.grace_s', '1', ?, 'test');",
-                (now,),
-            )
-        with open(os.path.join(self.run_dir, "wrapper.json"), "w", encoding="utf-8") as f:
-            json.dump({"pid": wpid, "starttime": wst}, f)
-        with open(os.path.join(self.run_dir, "stdout.log"), "w", encoding="utf-8") as f:
-            f.write('{"summary": "done"}\n')
-        with open(os.path.join(self.run_dir, "exit.json"), "w", encoding="utf-8") as f:
-            json.dump({"exit_code": 0, "signal": None, "ended_at": now}, f)
-        return wpid, wst
+        return self._seed_running_code_task()
 
     def test_watch_task_run_renews_lease_while_waiting_for_submit_git_state(self) -> None:
         self._seed_code_run()

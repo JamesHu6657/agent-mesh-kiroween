@@ -24,54 +24,16 @@ if sys.platform != "win32":
 else:
     fcntl = None  # type: ignore[assignment]
 
-from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT, STUB as WORKER_STUB
+from tests.unit.test_batch7_g6 import flock_held as _flock_held, write_text as _write
+from tests.unit.test_batch7_pr47_r4 import _env as _worker_env
+from tests.unit.test_inbox_worker_kit import SCRIPT as WORKER_SCRIPT
 
 # Worker spawns short-lived processes in its own session; hold /proc lock exclusively.
 MESH_PROC_LOCK = "exclusive"
 
 
-def _write(path, content, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    if mode is not None:
-        os.chmod(path, mode)
-
-
-def _flock_held(path):
-    fd = os.open(path, os.O_RDWR)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
-
-
 def _env(tmp, poll=False, grace_s="1"):
-    os.makedirs(os.path.join(tmp, "ws"), mode=0o700)
-    stub = os.path.join(tmp, "mesh")
-    body = WORKER_STUB
-    if poll:
-        body = body.replace(
-            'if [ -f "$D/lose" ]; then echo \'{"ok": false, "error": {"code": "LEASE_EXPIRED"}}\'; exit 9; fi',
-            'if [ -f "$D/lose" ]; then echo \'{"ok": false, "error": {"code": "LEASE_EXPIRED"}}\'; exit 9; fi\n'
-            '        sleep 0.05',
-        )
-    _write(stub, body, 0o755)
-    tok = os.path.join(tmp, "worker.token")
-    _write(tok, "tok\n", 0o600)
-    _write(os.path.join(tmp, "hb-every"), "0")
-    return dict(
-        os.environ,
-        MESH_BIN=stub,
-        MESH_TOKEN_FILE=tok,
-        STUB_DIR=tmp,
-        WAIT_TIMEOUT="1s",
-        WAIT_ROUNDS="1",
-        KILL_GRACE_S=str(grace_s),
-    )
+    return _worker_env(tmp, poll=poll, grace_s=grace_s)
 
 
 def _posix_fake_ps(

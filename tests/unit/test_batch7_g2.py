@@ -40,6 +40,7 @@ from mesh.errors import MeshError, SchemaTooNewError
 from mesh.platform import proc as plat_proc
 from mesh.platform.paths import temp_root
 from tests import tierlib
+from tests.helpers import wait_until as _wait_until
 
 MESH_PROC_LOCK = "shared"
 
@@ -64,15 +65,6 @@ _GROUP_SPAWN = (
     "    os._exit(0)\n"
     "sys.stdin.read()\n"
 )
-
-
-def _wait_until(pred, timeout: float = 10.0, step: float = 0.03) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return bool(pred())
 
 
 def _read_line_bounded(proc: subprocess.Popen, timeout: float = 10.0) -> str:

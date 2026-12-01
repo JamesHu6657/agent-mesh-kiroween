@@ -31,6 +31,7 @@ from mesh.daemon.handlers.task import (
 from mesh.daemon.server import DaemonServer
 from mesh.errors import MeshError
 from tests.gitfixture import GitFixture
+from tests.unit.test_full2_r3_a import _GitRepoTestBase
 from tests.helpers import fake_peer_creds
 
 
@@ -61,116 +62,11 @@ def _make_ctx(
     )
 
 
-class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
+class TestP1_1ReverseI9SupersededAndExcused(_GitRepoTestBase):
     """P1-1: reverse I9 must not blindly trust --superseded-by or deadlock on merged intermediates."""
 
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="mh-r2-p1-1-")
-        self.fixture = GitFixture()
-        env_patch = mock.patch.dict(os.environ, clear=False)
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
-        for k in [k for k in os.environ if k.startswith("GIT_")]:
-            del os.environ[k]
-        os.environ.update(self.fixture.git_env_vars())
-
-        self.repo = self.fixture.make_k0("R2P11")
-        self.base_sha = self.fixture.head(self.repo, "main")
-        self.integ = "mesh/prj_1/integration"
-        self.fixture.git(self.repo, "branch", self.integ, "main")
-
-        self.conn = init_db(os.path.join(self.tmp.name, "mesh.db"))
-        ts = "2026-01-01T00:00:00Z"
-        self.conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('usr_1', 'user', 'user', ?);", (ts,)
-        )
-        self.conn.execute(
-            "INSERT INTO principals (id, kind, name, created_at) VALUES ('agt_lead', 'agent', 'lead1', ?);", (ts,)
-        )
-        self.conn.execute(
-            "INSERT INTO agents (id, adapter, delivery, can_lead, max_concurrency, created_at, updated_at) "
-            "VALUES ('agt_lead', 'none', 'inbox', 1, 1, ?, ?);",
-            (ts, ts),
-        )
-        self.conn.execute(
-            "INSERT INTO projects (id, name, goal, status, repo_path, base_branch, integration_branch, "
-            "created_by, created_via, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-            ("prj_1", "p", "g", "active", self.repo, "main", self.integ, "usr_1", "direct", ts, ts),
-        )
-        self.conn.execute(
-            "INSERT INTO lead_assignments (id, project_id, agent_id, assigned_by, via, started_at) "
-            "VALUES ('lead_1', 'prj_1', 'agt_lead', 'usr_1', 'direct', ?);",
-            (ts,),
-        )
-        record_event(
-            self.conn,
-            type_="project.created",
-            actor_id="usr_1",
-            actor_kind="user",
-            via="direct",
-            project_id="prj_1",
-            to_state="active",
-        )
-        self.conn.commit()
-
-    def tearDown(self) -> None:
-        self.conn.close()
-        self.fixture.cleanup()
-        self.tmp.cleanup()
-
-    def _git_out(self, *args: str) -> str:
-        return self.fixture.git(self.repo, *args).stdout.strip()
-
-    def _commit_chain(self, branch: str, start_sha: str, files: list[tuple[str, str]]) -> list[str]:
-        self._git_out("branch", branch, start_sha)
-        wt = self.fixture.path(f"wt-{branch.replace('/', '_')}")
-        self.fixture.git(self.repo, "worktree", "add", wt, branch)
-        shas: list[str] = []
-        for idx, (fname, content) in enumerate(files):
-            Path(wt, fname).write_text(content, encoding="utf-8")
-            self.fixture.git(wt, "add", fname)
-            self.fixture.git(wt, "commit", "-q", "-m", f"{branch} step {idx}", identity=True)
-            shas.append(self.fixture.head(wt))
-        self.fixture.git(self.repo, "worktree", "remove", wt)
-        return shas
-
-    def _merge_branch(self, branch: str, msg: str = "merge branch") -> str:
-        wt = self.fixture.path(f"wt-integ-{branch.replace('/', '_')}")
-        self.fixture.git(self.repo, "worktree", "add", wt, self.integ)
-        self.fixture.git(wt, "merge", "--no-ff", "-m", msg, branch, identity=True)
-        mc = self.fixture.head(wt)
-        self.fixture.git(self.repo, "worktree", "remove", wt)
-        return mc
-
-    def _insert_task(
-        self,
-        task_id: str,
-        status: str,
-        branch: str,
-        base_commit: str,
-        *,
-        merge_json: dict | None = None,
-    ) -> None:
-        ts = "2026-01-01T00:00:00Z"
-        mj = json.dumps(merge_json) if merge_json is not None else None
-        with transaction(self.conn):
-            self.conn.execute(
-                "INSERT INTO tasks (id, project_id, title, spec, kind, status, assignee_agent_id, profile, "
-                "timeout_s, max_attempts, fence_seq, branch, base_commit, merge_json, created_by, "
-                "created_at, updated_at) VALUES (?, 'prj_1', ?, 'S', 'code', ?, 'agt_lead', 'edit', "
-                "3600, 3, 1, ?, ?, ?, 'usr_1', ?, ?);",
-                (task_id, task_id, status, branch, base_commit, mj, ts, ts),
-            )
-            record_event(
-                self.conn,
-                type_="task.created",
-                actor_id="usr_1",
-                actor_kind="user",
-                via="direct",
-                project_id="prj_1",
-                task_id=task_id,
-                to_state=status,
-            )
+    _tmp_prefix = "mh-r2-p1-1-"
+    _repo_name = "R2P11"
 
     def test_bogus_superseded_by_does_not_bypass_reverse_i9_or_allow_close_of_integrated_task(self) -> None:
         # Unrelated merged task tsk_other
@@ -191,7 +87,7 @@ class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
             handle_task_close(
                 _make_ctx(
                     self.conn,
-                    self.tmp.name,
+                    self.tmp,
                     "task.close",
                     {"task_id": "tsk_sneaky", "superseded_by": "tsk_other"},
                 )
@@ -218,7 +114,7 @@ class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
         self.assertEqual([v.details["task_id"] for v in viols], ["tsk_sneaky"])
         self.assertEqual(viols[0].details["merge_commit"], unrec_mc)
         with self.assertRaises(MeshError) as del_err:
-            handle_project_deliver(_make_ctx(self.conn, self.tmp.name, "project.deliver", {"project_id": "prj_1"}))
+            handle_project_deliver(_make_ctx(self.conn, self.tmp, "project.deliver", {"project_id": "prj_1"}))
         self.assertEqual(del_err.exception.code, c.INVALID_TRANSITION)
 
     def test_fast_forwarded_work_under_later_merged_task_is_not_excused(self) -> None:
@@ -274,7 +170,7 @@ class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
 
         self._git_out("checkout", "-q", "--detach", self.base_sha)
         self.assertEqual(invariants.check_i9_integrated_unmerged_tasks(self.conn, "prj_1"), [])
-        res = handle_project_deliver(_make_ctx(self.conn, self.tmp.name, "project.deliver", {"project_id": "prj_1"}))
+        res = handle_project_deliver(_make_ctx(self.conn, self.tmp, "project.deliver", {"project_id": "prj_1"}))
         self.assertEqual(res.data["new"], mc_m)
 
     def test_retroactive_task_close_on_cancelled_and_failed_tasks(self) -> None:
@@ -303,30 +199,30 @@ class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
         for tid in ("tsk_orig", "tsk_fail"):
             with self.assertRaises(MeshError) as bad_cm:
                 handle_task_close(
-                    _make_ctx(self.conn, self.tmp.name, "task.close", {"task_id": tid, "superseded_by": "tsk_other"})
+                    _make_ctx(self.conn, self.tmp, "task.close", {"task_id": tid, "superseded_by": "tsk_other"})
                 )
             self.assertEqual(bad_cm.exception.code, c.INVALID_TRANSITION)
 
         # Valid superseding task tsk_sup succeeds for both cancelled and failed tasks
         r1 = handle_task_close(
-            _make_ctx(self.conn, self.tmp.name, "task.close", {"task_id": "tsk_orig", "superseded_by": "tsk_sup"})
+            _make_ctx(self.conn, self.tmp, "task.close", {"task_id": "tsk_orig", "superseded_by": "tsk_sup"})
         )
         self.assertEqual((r1.data["status"], r1.data["superseded_by"]), ("cancelled", "tsk_sup"))
         r2 = handle_task_close(
-            _make_ctx(self.conn, self.tmp.name, "task.close", {"task_id": "tsk_fail", "superseded_by": "tsk_sup"})
+            _make_ctx(self.conn, self.tmp, "task.close", {"task_id": "tsk_fail", "superseded_by": "tsk_sup"})
         )
         self.assertEqual((r2.data["status"], r2.data["superseded_by"]), ("cancelled", "tsk_sup"))
 
         # Closing an already-closed task a second time must fail with conflict
         with self.assertRaises(MeshError) as dup_cm:
             handle_task_close(
-                _make_ctx(self.conn, self.tmp.name, "task.close", {"task_id": "tsk_orig", "superseded_by": "tsk_sup"})
+                _make_ctx(self.conn, self.tmp, "task.close", {"task_id": "tsk_orig", "superseded_by": "tsk_sup"})
             )
         self.assertEqual((dup_cm.exception.code, dup_cm.exception.exit_code), (c.INVALID_TRANSITION, c.EXIT_CONFLICT))
 
         self._git_out("checkout", "-q", "--detach", self.base_sha)
         self.assertEqual(invariants.check_invariants(self.conn), [])
-        res = handle_project_deliver(_make_ctx(self.conn, self.tmp.name, "project.deliver", {"project_id": "prj_1"}))
+        res = handle_project_deliver(_make_ctx(self.conn, self.tmp, "project.deliver", {"project_id": "prj_1"}))
         self.assertEqual(res.data["new"], mc_other)
 
     def test_unintegrated_reimplemented_accepted_task_still_closes_and_zero_noop_does_not_excuse(self) -> None:
@@ -341,7 +237,7 @@ class TestP1_1ReverseI9SupersededAndExcused(unittest.TestCase):
         self._commit_chain("mesh/prj_1/tsk_reimp", self.base_sha, [("reimp.txt", "r\n")])
         self._insert_task("tsk_reimp", "accepted", "mesh/prj_1/tsk_reimp", self.base_sha)
         res = handle_task_close(
-            _make_ctx(self.conn, self.tmp.name, "task.close", {"task_id": "tsk_reimp", "superseded_by": "tsk_m"})
+            _make_ctx(self.conn, self.tmp, "task.close", {"task_id": "tsk_reimp", "superseded_by": "tsk_m"})
         )
         self.assertEqual((res.data["status"], res.data["superseded_by"]), ("cancelled", "tsk_m"))
 

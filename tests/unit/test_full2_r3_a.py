@@ -80,8 +80,11 @@ async def _send_req(srv: DaemonServer, payload: dict) -> dict:
 
 
 class _GitRepoTestBase(unittest.TestCase):
+    _tmp_prefix: str = "mh-r3-a-"
+    _repo_name: str = "R3A"
+
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="mh-r3-a-")
+        self.tmp = tempfile.mkdtemp(prefix=self._tmp_prefix)
         for sub in ("run", "runs", "workspaces", "logs"):
             os.makedirs(os.path.join(self.tmp, sub), mode=0o700, exist_ok=True)
         self.fixture = GitFixture()
@@ -92,7 +95,7 @@ class _GitRepoTestBase(unittest.TestCase):
             del os.environ[k]
         os.environ.update(self.fixture.git_env_vars())
 
-        self.repo = self.fixture.make_k0("R3A")
+        self.repo = self.fixture.make_k0(self._repo_name)
         self.base_sha = self.fixture.head(self.repo, "main")
         self.integ = "mesh/prj_1/integration"
         self.fixture.git(self.repo, "branch", self.integ, "main")

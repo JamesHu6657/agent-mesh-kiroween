@@ -99,6 +99,16 @@ def cli_popen_argv(
     return [harness.bin_mesh, "--home", harness.home, *args], out_env
 
 
+def wait_until(pred: Callable[[], Any], timeout: float = 10.0, step: float = 0.02) -> bool:
+    """Poll *pred* every *step* seconds until truthy or *timeout* elapses."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
+
+
 def raw_socket_call(
     sock_path: str,
     payload: Union[bytes, Dict[str, Any]],
