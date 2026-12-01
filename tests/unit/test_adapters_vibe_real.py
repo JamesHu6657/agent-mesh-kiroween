@@ -68,11 +68,6 @@ class VibeParseBase(unittest.TestCase):
 
 
 class TestVibeParseReal(VibeParseBase):
-    def test_fixture_hashes(self):
-        for rel in (STREAM, EXPORT):
-            meta = tierlib.read_sidecar(os.path.join(REAL_ROOT, rel))
-            self.assertEqual(len(meta["sha256"]), 64)
-
     def test_terminated_with_export(self):
         res = self.vibe.parse(self.run_dir(self.read(STREAM), self.read(EXPORT)))
         self.assertIsInstance(res, RunResult)

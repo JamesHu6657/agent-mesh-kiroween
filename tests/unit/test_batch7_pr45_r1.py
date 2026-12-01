@@ -97,15 +97,6 @@ def _setup_home_and_db(tmp: str):
     return home, conn
 
 
-def _wait_until(pred, timeout: float = 5.0, step: float = 0.02) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return bool(pred())
-
-
 class TestP1_1RepoWorkspaceOverlapAndSymlinkDefaultRoot(unittest.TestCase):
     """P1-1: historical workspaces.root / protected paths & symlinked default workspaces dir."""
 

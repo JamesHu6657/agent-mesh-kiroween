@@ -23,10 +23,6 @@ from tests.integration.test_lead_turns import LeadTurnCase, create_agent
 from tests.stubs import create_test_stubs
 
 
-def _tok(prefix: str = "sk-", char: str = "z", length: int = 24) -> str:
-    return prefix + (char * length)
-
-
 class TestBatch7G3DaemonFlows(unittest.TestCase):
     """End-to-end daemon tests for redaction, MESH_SOCKET, auth event wakeup, and inbox wait supersede."""
 

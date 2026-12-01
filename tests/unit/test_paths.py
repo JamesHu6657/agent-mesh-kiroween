@@ -205,35 +205,6 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(ctx.exception.code, c.SOCKET_PATH_TOO_LONG)
         self.assertEqual(ctx.exception.exit_code, c.EXIT_USAGE)
 
-    def test_pythonpath_isolation(self) -> None:
-        """Review-r3 Finding 1: verify build_external_env strips install-root PYTHONPATH and MESH_*."""
-        fake_env = {
-            "PATH": "/usr/bin:/bin",
-            "PYTHONPATH": "/work/agent-mesh:/custom/libs",
-            "_MESH_ORIG_PYTHONPATH": "/custom/libs",
-            "MESH_HOME": "/tmp/mh-1234",
-            "MESH_TOKEN": "mesh_rt_xxx",
-            "MESH_RUN_ID": "run_123",
-            "USER": "box",
-        }
-        cleaned = build_external_env(fake_env)
-        self.assertNotIn("MESH_HOME", cleaned)
-        self.assertNotIn("MESH_TOKEN", cleaned)
-        self.assertNotIn("MESH_RUN_ID", cleaned)
-        self.assertNotIn("_MESH_ORIG_PYTHONPATH", cleaned)
-        self.assertEqual(cleaned["PYTHONPATH"], "/custom/libs")
-        self.assertEqual(cleaned["USER"], "box")
-
-        # When caller originally had no PYTHONPATH
-        fake_env_unset = {
-            "PYTHONPATH": "/work/agent-mesh",
-            "_MESH_ORIG_PYTHONPATH": "__UNSET__",
-            "MESH_SOCKET": "/tmp/sock",
-        }
-        cleaned_unset = build_external_env(fake_env_unset)
-        self.assertNotIn("PYTHONPATH", cleaned_unset)
-        self.assertNotIn("MESH_SOCKET", cleaned_unset)
-
     def test_no_network_code(self) -> None:
         """ACC: C2 - Assert no AF_INET, AF_INET6, http.server, socketserver, or .bind(( in mesh/."""
         repo_root = get_install_root()

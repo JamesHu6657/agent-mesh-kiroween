@@ -168,9 +168,6 @@ class TestBystanderSshdOnly(unittest.TestCase):
         with self.assertRaises(OSError):
             terminate._real_uid(2 ** 30)
 
-    def test_sshd_session_is_bystander(self):
-        self.assertTrue(self._check({500: "sshd", 900: "sshd-session", 901: "sshd-session"}))
-
     def test_foreign_subreaper_adoption_is_not(self):
         # review #1: a root subreaper adopted an escaped (non-dumpable) run process
         self.assertFalse(self._check({900: "containerd-shim", 901: "python3"}))

@@ -108,23 +108,6 @@ def _drop_event_triggers(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TRIGGER IF EXISTS events_no_delete;")
 
 
-def _recompute_hashes_with_mac(conn: sqlite3.Connection, k_user: bytes, start_idx: int = 0) -> None:
-    rows = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY seq ASC;").fetchall()]
-    prev_hash = "genesis" if start_idx == 0 else rows[start_idx - 1]["hash"]
-    for i in range(start_idx, len(rows)):
-        row = rows[i]
-        row["prev_hash"] = prev_hash
-        new_hash = compute_event_hash(row, prev_hash)
-        new_mac = row["user_mac"]
-        if row["actor_kind"] == "user" and row["via"] == "direct":
-            new_mac = compute_user_event_mac(k_user, new_hash)
-        conn.execute(
-            "UPDATE events SET prev_hash = ?, hash = ?, user_mac = ? WHERE seq = ?;",
-            (prev_hash, new_hash, new_mac, row["seq"]),
-        )
-        prev_hash = new_hash
-
-
 def _setup_initialized_home(tmp: str):
     home = os.path.join(tmp, "home")
     with mock.patch.dict(os.environ, {"MESH_TESTING": "1"}):
