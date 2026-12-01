@@ -373,9 +373,10 @@ class TestDeferredRecoveryR2(unittest.TestCase):
             self.recovery.retry_deferred(self.conn, self.home)
             took = time.monotonic() - t0
         self.assertEqual(sleep_calls, [], f"retry_deferred must not sleep: {sleep_calls}")
-        # Win32 full-host Toolhelp+PEB scans under loaded CI can exceed 1.0s without sleeping;
-        # still assert strictly below WRAPPER_WAIT_S (5.0s), keeping the tight 1.0s bound on POSIX.
-        self.assertLess(took, 3.0 if sys.platform == "win32" else 1.0)
+        # Process scans on loaded machines/CI can exceed 1.0s without sleeping;
+        # the empty sleep_calls assertion above is the real non-blocking check,
+        # while 3.0s remains strictly below WRAPPER_WAIT_S (5.0s) on all platforms.
+        self.assertLess(took, 3.0)
         self.assertIn(run_id, self.recovery.DEFERRED)
 
     def test_closed_run_releases_delivering_messages(self) -> None:

@@ -1,5 +1,6 @@
 """Handler for audit resource commands: verify."""
 
+import hmac
 import json
 import sqlite3
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -29,6 +30,20 @@ from mesh.core.redact import redact, redact_value
 from mesh.core.settings import get_default_settings, is_testing_mode
 from mesh.daemon.handlers.base import HandlerContext, HandlerResult
 from mesh.errors import MeshError
+
+
+def _mac_equals(actual: Any, expected: Any) -> bool:
+    """Constant-time MAC comparison requiring matching str or bytes types."""
+    if isinstance(actual, str) and isinstance(expected, str):
+        try:
+            actual_bytes = actual.encode("utf-8")
+            expected_bytes = expected.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return hmac.compare_digest(actual_bytes, expected_bytes)
+    if isinstance(actual, bytes) and isinstance(expected, bytes):
+        return hmac.compare_digest(actual, expected)
+    return False
 
 
 def _parse_json_dict(raw: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -244,7 +259,7 @@ def handle_audit_verify(ctx: HandlerContext) -> HandlerResult:
                 _flag_event(seq, f"Event {event_id} (seq {seq}) is missing user_mac signature for direct user actor")
             else:
                 expected_mac = compute_user_event_mac(ctx.k_user, row_hash)
-                if user_mac != expected_mac:
+                if not _mac_equals(user_mac, expected_mac):
                     _flag_event(seq, f"Event {event_id} (seq {seq}) user_mac signature mismatch")
 
         payload_obj = _parse_json_dict(row_dict.get("payload_json"))
@@ -784,7 +799,7 @@ def handle_audit_verify(ctx: HandlerContext) -> HandlerResult:
                     else:
                         decision = status
                     expected_mac = compute_user_approval_mac(ctx.k_user, aid, op_hash, decision, decided_at)
-                    if user_mac != expected_mac:
+                    if not _mac_equals(user_mac, expected_mac):
                         _flag_approval(aid, f"Approval {aid} direct user_mac signature mismatch")
             elif decided_via == "relayed":
                 relayed_decisions += 1
@@ -1216,7 +1231,7 @@ def handle_audit_verify(ctx: HandlerContext) -> HandlerResult:
                     gdict["source_approval_id"],
                     gdict["created_at"],
                 )
-                if gdict["user_mac"] != exp_gmac:
+                if not _mac_equals(gdict["user_mac"], exp_gmac):
                     _flag_state(f"grant:{gid}", f"Standing grant '{gid}' user_mac signature mismatch")
             cev_pair = grant_created_ev.get(gid)
             if cev_pair is None:
@@ -1247,7 +1262,7 @@ def handle_audit_verify(ctx: HandlerContext) -> HandlerResult:
                     _flag_state(f"grant:{gid}", f"Revoked standing grant '{gid}' is missing revoked_user_mac")
                 else:
                     exp_rmac = compute_user_grant_revoke_mac(ctx.k_user, gid, gdict["revoked_at"])
-                    if gdict["revoked_user_mac"] != exp_rmac:
+                    if not _mac_equals(gdict["revoked_user_mac"], exp_rmac):
                         _flag_state(f"grant:{gid}", f"Standing grant '{gid}' revoked_user_mac signature mismatch")
             elif rev_pair is not None:
                 _flag_state(f"grant:{gid}", f"Standing grant '{gid}' has a grant.revoked event but is still active in standing_grants")
