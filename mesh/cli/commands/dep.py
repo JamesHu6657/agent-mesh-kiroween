@@ -6,7 +6,6 @@ from typing import Any, Dict
 from mesh.client import MeshClient
 import mesh.constants as c
 from mesh.errors import MeshError
-from mesh.errors import NotImplementedInM1Error
 
 
 def register_dep_commands(subparsers: argparse._SubParsersAction, parent_parser: argparse.ArgumentParser) -> None:

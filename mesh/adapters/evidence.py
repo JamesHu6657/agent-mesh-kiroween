@@ -143,12 +143,6 @@ def latest_probe(conn: Optional[sqlite3.Connection], adapter_id: str,
     return (version or None), probed_at
 
 
-def latest_probe_version(conn: Optional[sqlite3.Connection], adapter_id: str,
-                         binary_path: Optional[str]) -> Optional[str]:
-    """Version of the newest successful ``adapter_probes`` row for exactly this binary, or None."""
-    return latest_probe(conn, adapter_id, binary_path)[0]
-
-
 def binary_changed_since(binary_path: Optional[str], probed_at: Optional[str]) -> bool:
     """Stat only (no process): True when the binary's mtime is later than the probe row, i.e.
     it was replaced/updated after the version was recorded (Kiro r5 finding 3). A binary that

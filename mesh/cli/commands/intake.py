@@ -1,10 +1,10 @@
 """Intake resource commands: submit."""
 
 import argparse
-import os
 from typing import Any, Dict
 
 from mesh.client import MeshClient
+from mesh.cli.commands.project import _build_project_create_payload
 
 
 def register_intake_commands(subparsers: argparse._SubParsersAction, parent_parser: argparse.ArgumentParser) -> None:
@@ -39,21 +39,9 @@ def register_intake_commands(subparsers: argparse._SubParsersAction, parent_pars
 
 
 def handle_intake_submit(args: argparse.Namespace) -> Dict[str, Any]:
-    repo = getattr(args, "repo", None)
     client = MeshClient(home=args.home)
-    payload = {
-        # The daemon has its own cwd: send an absolute path (realpath is the daemon's job).
-        "repo": os.path.abspath(repo) if isinstance(repo, str) and repo.strip() and "\x00" not in repo else repo,
-        "title": getattr(args, "title", None),
-        "goal": getattr(args, "goal", None),
-        "criterion": getattr(args, "criterion", None) or getattr(args, "criteria", None) or [],
-        "lead": getattr(args, "lead", None),
-        "base_branch": getattr(args, "base_branch", None),
-        "test_command": getattr(args, "test_command", None),
-        "depends_on_project": getattr(args, "depends_on_project", None) or getattr(args, "depends_on_projects", None) or [],
-        "origin_ref": getattr(args, "origin_ref", None),
-        "project": getattr(args, "project", None),
-        "message": getattr(args, "message", None),
-    }
+    payload = _build_project_create_payload(args)
+    payload["project"] = getattr(args, "project", None)
+    payload["message"] = getattr(args, "message", None)
     resp = client.execute_cmd(args, "intake.submit", payload)
     return resp.get("data", {})

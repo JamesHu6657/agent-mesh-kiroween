@@ -3,7 +3,7 @@
 import argparse
 import os
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from mesh.client import MeshClient
 import mesh.constants as c
@@ -499,6 +499,28 @@ def _validate_expires_in(expires_in: Any) -> None:
         )
 
 
+def _raise_out_exists_if_replay_miss(
+    exc: MeshError,
+    path: Optional[str],
+    existed_before: bool,
+    force: bool,
+    cmd_prefix: str,
+) -> None:
+    if (
+        path is not None
+        and existed_before
+        and not force
+        and exc.code == c.INVALID_ARGUMENT
+        and (exc.details or {}).get("reason") == "replay_only_miss"
+    ):
+        raise MeshError(
+            code=c.INVALID_ARGUMENT,
+            exit_code=c.EXIT_USAGE,
+            message=f"{cmd_prefix}: {path} already exists; use --force to replace it",
+            details={"param": "out", "token_file": path},
+        ) from exc
+
+
 def handle_agent_token_issue(args: argparse.Namespace) -> Dict[str, Any]:
     import copy
 
@@ -518,19 +540,7 @@ def handle_agent_token_issue(args: argparse.Namespace) -> Dict[str, Any]:
     try:
         resp = client.execute_cmd(req_args, "agent.token.issue", {"name": args.name, "expires_in": args.expires_in})
     except MeshError as exc:
-        if (
-            path is not None
-            and existed_before
-            and not force
-            and exc.code == c.INVALID_ARGUMENT
-            and (exc.details or {}).get("reason") == "replay_only_miss"
-        ):
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message=f"mesh agent token issue --out: {path} already exists; use --force to replace it",
-                details={"param": "out", "token_file": path},
-            ) from exc
+        _raise_out_exists_if_replay_miss(exc, path, existed_before, force, "mesh agent token issue --out")
         raise
     finally:
         _sync_req_meta(req_args, args)
@@ -636,18 +646,7 @@ def handle_agent_onboard(args: argparse.Namespace) -> Dict[str, Any]:
     try:
         created = client.execute_cmd(create_args, "agent.create", payload).get("data", {})
     except MeshError as exc:
-        if (
-            existed_before
-            and not force
-            and exc.code == c.INVALID_ARGUMENT
-            and (exc.details or {}).get("reason") == "replay_only_miss"
-        ):
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message=f"mesh agent onboard --out: {path} already exists; use --force to replace it",
-                details={"param": "out", "token_file": path},
-            ) from exc
+        _raise_out_exists_if_replay_miss(exc, path, existed_before, force, "mesh agent onboard --out")
         raise
     finally:
         _sync_req_meta(create_args, args)
@@ -677,18 +676,7 @@ def handle_agent_onboard(args: argparse.Namespace) -> Dict[str, Any]:
         issued = client.execute_cmd(issue_args, "agent.token.issue",
                                     {"name": args.name, "expires_in": args.expires_in}).get("data", {})
     except MeshError as exc:
-        if (
-            existed_before
-            and not force
-            and exc.code == c.INVALID_ARGUMENT
-            and (exc.details or {}).get("reason") == "replay_only_miss"
-        ):
-            raise MeshError(
-                code=c.INVALID_ARGUMENT,
-                exit_code=c.EXIT_USAGE,
-                message=f"mesh agent onboard --out: {path} already exists; use --force to replace it",
-                details={"param": "out", "token_file": path},
-            ) from exc
+        _raise_out_exists_if_replay_miss(exc, path, existed_before, force, "mesh agent onboard --out")
         raise MeshError(exc.code, exit_code=exc.exit_code,
                         message=(f"agent {args.name} was created but no token was issued ({exc.message}); "
                                  f"issue one with `mesh agent token issue {args.name} --out {path} --user`"),

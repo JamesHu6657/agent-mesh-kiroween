@@ -1,13 +1,11 @@
 """Event resource commands: list, tail."""
 
 import argparse
-import json
-import sys
 from typing import Any, Dict
 
 from mesh.client import MeshClient
 import mesh.constants as c
-from mesh.errors import MeshError, NotImplementedInM1Error
+from mesh.errors import MeshError
 
 
 def register_event_commands(subparsers: argparse._SubParsersAction, parent_parser: argparse.ArgumentParser) -> None:
@@ -81,7 +79,3 @@ def handle_event_tail(args: argparse.Namespace) -> Dict[str, Any]:
         "timeout": getattr(args, "timeout", None),
     }
     return client.stream_cmd(args, "event.tail", payload)
-
-
-def handle_event(verb: str, milestone: str) -> Dict[str, Any]:
-    raise NotImplementedInM1Error(verb, milestone)

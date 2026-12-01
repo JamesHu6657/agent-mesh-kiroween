@@ -1,13 +1,10 @@
 """Top-level CLI commands: init, status, whoami, version, help."""
 
 import argparse
-import getpass
-import os
-import sys
 from typing import Any, Dict
 
 import mesh
-import mesh.constants as c
+from mesh.cli.commands import _refuse_dry_run
 from mesh.errors import MeshError, NotImplementedInM1Error
 from mesh.cli.help import get_topic_help, HELP_TOPICS
 from mesh.client import MeshClient
@@ -83,17 +80,6 @@ def register_top_commands(subparsers: argparse._SubParsersAction, parent_parser:
 
 def _handle_top(args: argparse.Namespace) -> Dict[str, Any]:
     raise NotImplementedInM1Error("top", milestone=None)
-
-
-def _refuse_dry_run(args: argparse.Namespace, what: str) -> None:
-    """Linear full review C1: local commands that write cannot simulate; refuse rather
-    than perform the change under --dry-run."""
-    if getattr(args, "dry_run", False):
-        import mesh.constants as _c
-        from mesh.errors import MeshError as _ME
-        raise _ME(_c.INVALID_ARGUMENT, exit_code=_c.EXIT_USAGE,
-                  message=f"{what} does not support --dry-run (it would change local state); run it without --dry-run",
-                  details={"param": "dry_run"})
 
 
 def handle_init(args: argparse.Namespace) -> Dict[str, Any]:

@@ -20,7 +20,6 @@ from mesh.desktop.i18n import normalize_language_pref
 from mesh.platform import perms
 from mesh.platform.fs import atomic_replace
 
-_ALLOWED_WINDOW_KEYS = frozenset({"x", "y", "width", "height", "maximized"})
 _ALLOWED_PREF_KEYS = frozenset({"close_to_tray", "tray_hint_shown"})
 _ALLOWED_STR_PREF_KEYS = frozenset({"language"})
 

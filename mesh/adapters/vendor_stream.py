@@ -14,20 +14,15 @@ the official sources its event names come from; this module only holds what both
 """
 
 import json
-import os
 import re
-import sys
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from mesh.adapters.base import (
     Probe,
-    _win_pathext,
-    is_tripwire_shim_path,
     open_run_file_nofollow,
     record_adapter_probe,
     resolve_executable_on_path,
 )
-from mesh.constants import build_external_env
 from mesh.core.redact import redact
 
 #: mesh/runwrap.py writes this line once stdout.log reached its cap; the rest is dropped.
