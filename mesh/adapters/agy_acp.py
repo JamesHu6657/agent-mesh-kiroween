@@ -47,6 +47,7 @@ from mesh.adapters.base import (
 
 ACP_EVENTS_FILENAME = "acp-events.jsonl"
 ACP_RESULT_FILENAME = "acp-result.json"
+DEFAULT_FALLBACK_MAX_TEXT_BYTES = 2 * 1024 * 1024
 _ACP_SUBCMD_RE = re.compile(r"(?:^|[\s,\[(])acp(?:[\s,\])]|$)", re.MULTILINE)
 _INSTALL_HINT = "agy not found on PATH: install Antigravity CLI (agy) or pass --binary <path>"
 
@@ -57,8 +58,12 @@ def _has_acp_subcommand(help_text: str) -> bool:
     return bool(_ACP_SUBCMD_RE.search(help_text))
 
 
-def _scan_events_fallback(events_path: str) -> Dict[str, Any]:
+def _scan_events_fallback(
+    events_path: str,
+    max_text_bytes: int = DEFAULT_FALLBACK_MAX_TEXT_BYTES,
+) -> Dict[str, Any]:
     """Best-effort fallback scan of ``acp-events.jsonl`` when ``acp-result.json`` is missing."""
+    max_text_bytes = max(64, int(max_text_bytes))
     out: Dict[str, Any] = {
         "exists": False,
         "session_id": None,
@@ -66,10 +71,30 @@ def _scan_events_fallback(events_path: str) -> Dict[str, Any]:
         "stop_reason": None,
         "malformed": 0,
         "events_truncated": False,
+        "text_truncated": False,
         "permission_allowed": 0,
         "permission_denied": 0,
     }
     text_parts: List[str] = []
+    text_bytes = 0
+
+    def _append_fb_text(piece: str) -> None:
+        nonlocal text_bytes
+        if not piece or out["text_truncated"]:
+            return
+        encoded = piece.encode("utf-8", errors="replace")
+        room = max_text_bytes - text_bytes
+        if len(encoded) <= room:
+            text_parts.append(piece)
+            text_bytes += len(encoded)
+        else:
+            if room > 0:
+                clipped = encoded[:room].decode("utf-8", errors="ignore")
+                if clipped:
+                    text_parts.append(clipped)
+                    text_bytes += len(clipped.encode("utf-8"))
+            out["text_truncated"] = True
+
     try:
         fp = open_run_file_nofollow(events_path, encoding="utf-8", errors="replace")
     except OSError:
@@ -99,11 +124,11 @@ def _scan_events_fallback(events_path: str) -> Dict[str, Any]:
                 if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
                     content = update.get("content")
                     if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
-                        text_parts.append(content["text"])
+                        _append_fb_text(content["text"])
                     elif isinstance(content, list):
                         for item in content:
                             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                                text_parts.append(item["text"])
+                                _append_fb_text(item["text"])
             elif etype == "permission_decision":
                 if ev.get("allowed") is True:
                     out["permission_allowed"] += 1
@@ -219,6 +244,7 @@ class AgyAcpAdapter(Adapter):
                 "permission_allowed": fb["permission_allowed"],
                 "permission_denied": fb["permission_denied"],
                 "events_truncated": fb["events_truncated"],
+                "text_truncated": fb["text_truncated"],
                 "error": "missing acp-result.json",
             }
             if fb["malformed"]:
@@ -286,7 +312,9 @@ class AgyAcpAdapter(Adapter):
             usage_out["stderr_tail"] = vs.bounded(stderr_tail)
 
         meaning: Optional[str] = None
-        if error_msg is not None:
+        if error_kind in ("timeout", "terminated"):
+            meaning = vs.INCOMPLETE
+        elif error_msg is not None:
             classified = vs.classify_error_text(error_msg) or vs.classify_error_text(stderr_tail)
             if classified:
                 meaning = classified
@@ -296,6 +324,8 @@ class AgyAcpAdapter(Adapter):
                 meaning = vs.RUN_ERROR
         elif stop_reason == "end_turn":
             meaning = None
+        elif stop_reason == "cancelled":
+            meaning = vs.INCOMPLETE
         elif stop_reason == "max_turn_requests":
             meaning = "turn_limit"
         elif stop_reason == "max_tokens":

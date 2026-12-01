@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -35,7 +36,8 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from mesh.constants import build_external_env
-from mesh.core.redact import redact
+from mesh.core.redact import collect_exact_values, redact, redact_value
+from mesh.platform import paths as plat_paths
 from mesh.platform import perms as plat_perms
 from mesh.platform import pipe_pump as plat_pipe_pump
 from mesh.platform import proc as plat_proc
@@ -47,6 +49,7 @@ ACP_RESULT_FILENAME = "acp-result.json"
 
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_HANDSHAKE_TIMEOUT_S = 30.0
+DEFAULT_CANCEL_GRACE_S = 1.0
 DEFAULT_KILL_GRACE_S = 2.0
 DEFAULT_MAX_LINE_BYTES = 1 * 1024 * 1024       # 1 MiB per JSON-RPC stdout line
 DEFAULT_MAX_EVENTS_BYTES = 16 * 1024 * 1024    # 16 MiB events JSONL cap
@@ -59,22 +62,85 @@ EDIT_KINDS = frozenset({"edit", "delete", "move"})
 EXEC_KINDS = frozenset({"execute"})
 UNRESTRICTED_KNOWN_KINDS = READ_ONLY_KINDS | EDIT_KINDS | EXEC_KINDS | frozenset({"fetch", "switch_mode", "other"})
 
-_PATH_INPUT_KEYS = (
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+_SINGLE_PATH_KEY_NORMS = frozenset({
     "path",
-    "file_path",
-    "target_file",
-    "TargetFile",
-    "AbsolutePath",
-    "old_path",
-    "new_path",
-    "destination",
+    "filepath",
+    "file",
+    "filename",
+    "targetfile",
+    "targetpath",
+    "targeturi",
+    "absolutepath",
+    "oldpath",
+    "newpath",
+    "oldfile",
+    "newfile",
+    "olduri",
+    "newuri",
     "source",
-)
-_PATH_LIST_KEYS = ("paths", "files")
+    "sourcepath",
+    "sourcefile",
+    "sourceuri",
+    "destination",
+    "destinationpath",
+    "destinationfile",
+    "destinationuri",
+    "dest",
+    "destpath",
+    "dst",
+    "dstpath",
+    "frompath",
+    "topath",
+    "fromfile",
+    "tofile",
+    "fromuri",
+    "touri",
+    "uri",
+    "fileuri",
+    "dirpath",
+    "directory",
+    "directorypath",
+    "folder",
+    "folderpath",
+    "workdir",
+    "cwd",
+})
+_LIST_PATH_KEY_NORMS = frozenset({
+    "paths",
+    "files",
+    "filepaths",
+    "targetfiles",
+    "targetpaths",
+    "uris",
+    "fileuris",
+    "locations",
+})
+_NESTED_EDIT_LIST_KEY_NORMS = frozenset({
+    "edits",
+    "changes",
+    "operations",
+})
 
 
 def _can_use_win_jobs() -> bool:
     return sys.platform == "win32" and os.name == "nt"
+
+
+def _json_dumps_safe(
+    obj: Any,
+    *,
+    sort_keys: bool = False,
+    separators: Optional[Tuple[str, str]] = None,
+) -> str:
+    """JSON-serialize with UTF-8 output while escaping lone surrogates as ``\\udXXX``."""
+    s = json.dumps(obj, sort_keys=sort_keys, ensure_ascii=False, separators=separators)
+    if _LONE_SURROGATE_RE.search(s):
+        s = _LONE_SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", s)
+    return s
 
 
 def _atomic_write_json(path: str, doc: Dict[str, Any]) -> None:
@@ -84,7 +150,7 @@ def _atomic_write_json(path: str, doc: Dict[str, Any]) -> None:
     try:
         try:
             plat_perms.fchmod_private(fd, 0o600)
-            payload = (json.dumps(doc, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+            payload = (_json_dumps_safe(doc, sort_keys=True) + "\n").encode("utf-8")
             view = memoryview(payload)
             while view:
                 n = os.write(fd, view)
@@ -101,14 +167,32 @@ def _atomic_write_json(path: str, doc: Dict[str, Any]) -> None:
         raise
 
 
-def _redact_obj(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return redact(obj)
-    if isinstance(obj, list):
-        return [_redact_obj(item) for item in obj]
-    if isinstance(obj, dict):
-        return {str(k): _redact_obj(v) for k, v in obj.items()}
-    return obj
+def _collect_session_exact_values(env: Optional[Dict[str, str]] = None) -> List[Tuple[str, str]]:
+    """Collect secret env values from current process env (and explicit *env* if provided)."""
+    pairs = collect_exact_values()
+    if env is not None:
+        seen = set(pairs)
+        for pair in collect_exact_values(env=env):
+            if pair not in seen:
+                pairs.append(pair)
+                seen.add(pair)
+        pairs.sort(key=lambda pair: len(pair[1]), reverse=True)
+    return pairs
+
+
+def _build_agent_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build spawned agent env, preserving ``MESH_RUN_ID`` for Mesh's orphan reaper."""
+    if env is not None:
+        return dict(env)
+    spawn_env = build_external_env()
+    mesh_run_id = os.environ.get("MESH_RUN_ID")
+    if mesh_run_id:
+        spawn_env["MESH_RUN_ID"] = mesh_run_id
+    return spawn_env
+
+
+def _redact_obj(obj: Any, exact_values: Optional[Sequence[Tuple[str, str]]] = None) -> Any:
+    return redact_value(obj, exact_values=exact_values, jsonl=True)
 
 
 def is_path_within_worktree(raw_path: Any, worktree: str) -> bool:
@@ -117,35 +201,111 @@ def is_path_within_worktree(raw_path: Any, worktree: str) -> bool:
         return False
     if not isinstance(worktree, str) or not worktree.strip() or "\x00" in worktree:
         return False
+    stripped = raw_path.lstrip()
+    if stripped.startswith("~"):
+        return False
+    if _URI_SCHEME_RE.match(stripped) or stripped.lower().startswith("file:"):
+        return False
+    if _WIN_DRIVE_REL_RE.match(stripped):
+        return False
+    if (
+        sys.platform == "win32"
+        and raw_path.startswith(("\\", "/"))
+        and not raw_path.startswith(("\\\\", "//"))
+    ):
+        return False
     try:
         ws_real = os.path.realpath(worktree)
         candidate = raw_path if os.path.isabs(raw_path) else os.path.join(ws_real, raw_path)
-        cand_real = os.path.realpath(candidate)
-        return os.path.commonpath([ws_real, cand_real]) == ws_real
+        return plat_paths.is_path_equal_or_parent(ws_real, candidate)
     except (ValueError, OSError):
         return False
 
 
-def _extract_tool_paths(tool_call: Dict[str, Any]) -> List[str]:
-    paths: List[str] = []
-    locations = tool_call.get("locations")
-    if isinstance(locations, list):
-        for loc in locations:
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                paths.append(loc["path"])
-    raw_input = tool_call.get("rawInput")
-    if isinstance(raw_input, dict):
-        for key in _PATH_INPUT_KEYS:
-            val = raw_input.get(key)
+def _norm_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+def _extract_paths_from_dict(
+    mapping: Dict[str, Any],
+    paths: List[str],
+    *,
+    require_path_key: bool = False,
+) -> bool:
+    """Append extracted paths from *mapping* into *paths*; return True if malformed."""
+    malformed = False
+    found_path_key = False
+    for key, val in mapping.items():
+        if not isinstance(key, str):
+            continue
+        norm = _norm_key(key)
+        if norm in _SINGLE_PATH_KEY_NORMS:
+            if val is None:
+                continue
             if isinstance(val, str):
+                found_path_key = True
                 paths.append(val)
-        for key in _PATH_LIST_KEYS:
-            val = raw_input.get(key)
+            else:
+                malformed = True
+        elif norm in _LIST_PATH_KEY_NORMS:
+            if val is None:
+                continue
+            if not isinstance(val, list):
+                malformed = True
+                continue
+            for item in val:
+                if isinstance(item, str):
+                    found_path_key = True
+                    paths.append(item)
+                elif isinstance(item, dict):
+                    if _extract_paths_from_dict(item, paths, require_path_key=True):
+                        malformed = True
+                    else:
+                        found_path_key = True
+                else:
+                    malformed = True
+        elif norm in _NESTED_EDIT_LIST_KEY_NORMS:
+            if val is None:
+                continue
             if isinstance(val, list):
                 for item in val:
-                    if isinstance(item, str):
-                        paths.append(item)
-    return paths
+                    if isinstance(item, dict):
+                        if _extract_paths_from_dict(item, paths, require_path_key=False):
+                            malformed = True
+    if require_path_key and not found_path_key:
+        malformed = True
+    return malformed
+
+
+def _extract_tool_paths(tool_call: Dict[str, Any]) -> Tuple[List[str], bool]:
+    """Extract candidate target paths from ACP ``toolCall``.
+
+    Returns ``(paths, malformed)`` where ``malformed`` is True if any recognized
+    path field has a non-string/unparseable structure (fail closed).
+    """
+    paths: List[str] = []
+    malformed = False
+
+    if "locations" in tool_call and tool_call["locations"] is not None:
+        locations = tool_call["locations"]
+        if not isinstance(locations, list):
+            malformed = True
+        else:
+            for loc in locations:
+                if not isinstance(loc, dict):
+                    malformed = True
+                elif _extract_paths_from_dict(loc, paths, require_path_key=True):
+                    malformed = True
+
+    if "rawInput" in tool_call and tool_call["rawInput"] is not None:
+        raw_input = tool_call["rawInput"]
+        if isinstance(raw_input, dict):
+            if _extract_paths_from_dict(raw_input, paths, require_path_key=False):
+                malformed = True
+        else:
+            malformed = True
+
+    return paths, malformed
 
 
 def _pick_option_id(options: Any, preferred_kinds: Sequence[str]) -> Optional[str]:
@@ -193,14 +353,21 @@ def decide_permission(profile: str, params: Any, worktree: str) -> Dict[str, Any
             want_allow = True
             reason = f"edit allows '{kind}'"
         elif kind in EDIT_KINDS:
-            paths = _extract_tool_paths(tool_call)
-            outside = [p for p in paths if not is_path_within_worktree(p, worktree)]
-            if outside:
+            paths, malformed_paths = _extract_tool_paths(tool_call)
+            if malformed_paths:
                 want_allow = False
-                reason = "edit target outside worktree"
+                reason = "malformed edit target path (fail closed)"
+            elif not paths:
+                want_allow = False
+                reason = f"edit '{kind}' missing target paths (fail closed)"
             else:
-                want_allow = True
-                reason = f"edit allows '{kind}' within worktree"
+                outside = [p for p in paths if not is_path_within_worktree(p, worktree)]
+                if outside:
+                    want_allow = False
+                    reason = "edit target outside worktree"
+                else:
+                    want_allow = True
+                    reason = f"edit allows '{kind}' within worktree"
         else:
             want_allow = False
             reason = f"edit denies '{kind}'"
@@ -265,7 +432,7 @@ def _find_model_config_option(session_result: Any, requested_model: str) -> Opti
             continue
         raw_choices = opt.get("options")
         if not isinstance(raw_choices, list):
-            return None
+            continue
         advertised: List[str] = []
         for entry in raw_choices:
             if not isinstance(entry, dict):
@@ -299,10 +466,17 @@ def _extract_chunk_text(update: Dict[str, Any]) -> str:
 class _EventsWriter:
     """Bounded, redacted JSONL writer for ``acp-events.jsonl`` (0600, nofollow)."""
 
-    def __init__(self, path: str, max_bytes: int, emit_stdout: bool = False) -> None:
+    def __init__(
+        self,
+        path: str,
+        max_bytes: int,
+        emit_stdout: bool = False,
+        exact_values: Optional[Sequence[Tuple[str, str]]] = None,
+    ) -> None:
         self.path = path
         self.max_bytes = max(0, int(max_bytes))
         self.emit_stdout = emit_stdout
+        self.exact_values = list(exact_values) if exact_values is not None else collect_exact_values()
         self.written = 0
         self.truncated = False
         self._fp: Optional[Any] = None
@@ -317,8 +491,8 @@ class _EventsWriter:
     def write_event(self, event: Dict[str, Any]) -> None:
         if self._fp is None:
             return
-        safe_event = _redact_obj(event)
-        line = (json.dumps(safe_event, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        safe_event = redact_value(event, exact_values=self.exact_values, jsonl=True)
+        line = (_json_dumps_safe(safe_event, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         if self.written + len(line) > self.max_bytes:
             if not self.truncated:
                 self.truncated = True
@@ -381,15 +555,9 @@ def _stdout_reader_thread(
             if not chunk:
                 _put_with_stop(out_queue, ("eof", None), stop_flag)
                 return
-            if len(chunk) > max_line_bytes and not chunk.endswith(b"\n"):
-                # Discard remainder of oversized line so memory stays bounded.
-                while not stop_flag.is_set():
-                    tail = stream.readline(65536)
-                    if not tail or tail.endswith(b"\n"):
-                        break
-                if not _put_with_stop(out_queue, ("oversized_line", max_line_bytes), stop_flag):
-                    return
-                continue
+            if len(chunk) > max_line_bytes:
+                _put_with_stop(out_queue, ("oversized_line", max_line_bytes), stop_flag)
+                return
             if not _put_with_stop(out_queue, ("line", chunk), stop_flag):
                 return
     except Exception as exc:
@@ -400,16 +568,24 @@ def _stderr_drainer_thread(
     stream: Any,
     buf: bytearray,
     max_bytes: int,
+    lock: threading.Lock,
 ) -> None:
-    """Drain child stderr continuously so the child never blocks, keeping up to *max_bytes*."""
+    """Drain child stderr continuously so the child never blocks, keeping the trailing *max_bytes*."""
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
                 return
-            room = max_bytes - len(buf)
-            if room > 0:
-                buf.extend(chunk[:room])
+            if max_bytes <= 0:
+                continue
+            with lock:
+                if len(chunk) >= max_bytes:
+                    buf[:] = chunk[-max_bytes:]
+                else:
+                    overflow = len(buf) + len(chunk) - max_bytes
+                    if overflow > 0:
+                        del buf[:overflow]
+                    buf.extend(chunk)
     except OSError:
         return
 
@@ -493,6 +669,7 @@ def run_acp_session(
     model: Optional[str] = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     handshake_timeout_s: float = DEFAULT_HANDSHAKE_TIMEOUT_S,
+    cancel_grace_s: float = DEFAULT_CANCEL_GRACE_S,
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     max_events_bytes: int = DEFAULT_MAX_EVENTS_BYTES,
     max_text_bytes: int = DEFAULT_MAX_TEXT_BYTES,
@@ -507,10 +684,13 @@ def run_acp_session(
 
     timeout_s = max(0.05, float(timeout_s))
     handshake_timeout_s = max(0.05, min(timeout_s, float(handshake_timeout_s)))
+    cancel_grace_s = max(0.0, float(cancel_grace_s))
     max_line_bytes = max(256, int(max_line_bytes))
     max_events_bytes = max(256, int(max_events_bytes))
     max_text_bytes = max(64, int(max_text_bytes))
     max_stderr_bytes = max(64, int(max_stderr_bytes))
+
+    exact_values = _collect_session_exact_values(env)
 
     result_doc: Dict[str, Any] = {
         "schema_version": 1,
@@ -537,9 +717,17 @@ def run_acp_session(
     text_truncated = False
     usage_info: Optional[Dict[str, Any]] = None
     terminated_signal: List[int] = []
+    cancel_event = threading.Event()
     stop_flag = threading.Event()
     stderr_buf = bytearray()
-    events_writer = _EventsWriter(events_path, max_bytes=max_events_bytes, emit_stdout=emit_stdout)
+    stderr_lock = threading.Lock()
+    cancel_ack = False
+    events_writer = _EventsWriter(
+        events_path,
+        max_bytes=max_events_bytes,
+        emit_stdout=emit_stdout,
+        exact_values=exact_values,
+    )
 
     proc: Optional[subprocess.Popen[bytes]] = None
     job: Any = None
@@ -551,13 +739,15 @@ def run_acp_session(
     if threading.current_thread() is threading.main_thread():
         def _on_sig(signum: int, _frame: Any) -> None:
             terminated_signal.append(signum)
-            stop_flag.set()
+            cancel_event.set()
             try:
                 out_queue.put_nowait(("signal", signum))
             except queue.Full:
                 pass
 
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGBREAK", None)):
+            if sig is None:
+                continue
             try:
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_sig)
@@ -583,7 +773,7 @@ def run_acp_session(
 
     def _send_json(msg: Dict[str, Any]) -> None:
         assert proc is not None and proc.stdin is not None
-        payload = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        payload = (_json_dumps_safe(msg, separators=(",", ":")) + "\n").encode("utf-8")
         proc.stdin.write(payload)
         proc.stdin.flush()
 
@@ -641,13 +831,26 @@ def run_acp_session(
                 "error": {"code": -32601, "message": f"Method '{method}' not supported by client"},
             })
 
-    def _wait_for_response(expected_id: int, deadline: float, phase: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+    def _is_matching_response(msg: Dict[str, Any], expected_id: int) -> bool:
+        msg_id = msg.get("id")
+        return (
+            not isinstance(msg_id, bool)
+            and msg_id == expected_id
+            and ("result" in msg or "error" in msg)
+        )
+
+    def _wait_for_response(
+        expected_id: int,
+        deadline: float,
+        phase: str,
+        phase_timeout_s: float,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
         while True:
-            if stop_flag.is_set() or terminated_signal:
+            if cancel_event.is_set() or stop_flag.is_set() or terminated_signal:
                 return None, "terminated", "terminated"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None, f"timeout during {phase} after {timeout_s:.1f}s", "timeout"
+                return None, f"timeout during {phase} after {phase_timeout_s:.1f}s", "timeout"
             try:
                 kind, payload = out_queue.get(timeout=min(0.25, remaining))
             except queue.Empty:
@@ -680,7 +883,7 @@ def run_acp_session(
                 return None, f"non-object JSON frame from agent during {phase}", "malformed_json"
 
             # Response matching our outstanding request?
-            if msg.get("id") == expected_id and ("result" in msg or "error" in msg):
+            if _is_matching_response(msg, expected_id):
                 return msg, None, None
 
             # Notification or agent->client request
@@ -689,9 +892,97 @@ def run_acp_session(
             except OSError as exc:
                 return None, f"broken pipe replying to agent during {phase}: {exc}", "agent_exit"
 
+    def _cancel_active_prompt(session_id: str, prompt_req_id: int, reason: str) -> bool:
+        """Best-effort send ACP ``session/cancel`` and wait up to ``cancel_grace_s`` for reply."""
+        nonlocal usage_info
+        try:
+            _send_json({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": session_id},
+            })
+            events_writer.write_event({
+                "event": "session_cancel_sent",
+                "session_id": session_id,
+                "reason": reason,
+            })
+        except OSError:
+            return False
+
+        grace_deadline = time.monotonic() + cancel_grace_s
+        while True:
+            remaining = grace_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                kind, payload = out_queue.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
+            if kind == "signal":
+                continue
+            if kind in ("eof", "read_error"):
+                return False
+            if kind == "oversized_line":
+                result_doc["oversized_lines"] += 1
+                events_writer.write_event({"event": "oversized_line", "max_line_bytes": payload, "phase": "session/cancel"})
+                return False
+
+            raw_bytes: bytes = payload
+            line_str = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not line_str:
+                continue
+            try:
+                cmsg = json.loads(line_str)
+            except (ValueError, RecursionError):
+                return False
+            if not isinstance(cmsg, dict):
+                return False
+            if _is_matching_response(cmsg, prompt_req_id):
+                if isinstance(cmsg.get("result"), dict):
+                    sr = cmsg["result"].get("stopReason")
+                    if isinstance(sr, str):
+                        result_doc["stop_reason"] = sr
+                    if isinstance(cmsg["result"].get("usage"), dict):
+                        usage_info = dict(cmsg["result"]["usage"])
+                    events_writer.write_event({
+                        "event": "prompt_finished",
+                        "stop_reason": result_doc["stop_reason"],
+                    })
+                return True
+
+            cmethod = cmsg.get("method")
+            if cmethod == "session/update":
+                _handle_incoming_message(cmsg)
+            elif cmethod == "session/request_permission" and "id" in cmsg:
+                result_doc["permission_denied"] += 1
+                events_writer.write_event({
+                    "event": "permission_decision",
+                    "kind": "unknown",
+                    "allowed": False,
+                    "option_id": None,
+                    "reason": "session cancelling (fail closed)",
+                })
+                try:
+                    _send_json({
+                        "jsonrpc": "2.0",
+                        "id": cmsg["id"],
+                        "result": {"outcome": {"outcome": "cancelled"}},
+                    })
+                except OSError:
+                    return False
+            elif isinstance(cmethod, str) and "id" in cmsg:
+                try:
+                    _send_json({
+                        "jsonrpc": "2.0",
+                        "id": cmsg["id"],
+                        "error": {"code": -32601, "message": f"Method '{cmethod}' not supported by client"},
+                    })
+                except OSError:
+                    return False
+
     exit_code = 1
     try:
-        spawn_env = dict(env) if env is not None else build_external_env()
+        spawn_env = _build_agent_env(env)
         argv_list = [str(a) for a in agent_argv]
         if not argv_list:
             raise ValueError("agent_argv must not be empty")
@@ -714,7 +1005,9 @@ def run_acp_session(
             else:
                 proc = subprocess.Popen(cmd_arg, **popen_kwargs)
         else:
-            popen_kwargs["start_new_session"] = True
+            # Stay in runwrap's session so Mesh's POSIX orphan reaper finds the child tree,
+            # while giving the child its own process group for os.killpg teardown.
+            popen_kwargs["process_group"] = 0
             proc = subprocess.Popen(cmd_arg, **popen_kwargs)
 
         assert proc.stdout is not None and proc.stderr is not None
@@ -725,7 +1018,7 @@ def run_acp_session(
         )
         stderr_thread = threading.Thread(
             target=_stderr_drainer_thread,
-            args=(proc.stderr, stderr_buf, max_stderr_bytes),
+            args=(proc.stderr, stderr_buf, max_stderr_bytes, stderr_lock),
             daemon=True,
         )
         stdout_thread.start()
@@ -750,7 +1043,7 @@ def run_acp_session(
                 "clientInfo": {"name": "agent-mesh", "version": "1.0"},
             },
         })
-        resp, err, err_kind = _wait_for_response(req_id, handshake_deadline, "initialize")
+        resp, err, err_kind = _wait_for_response(req_id, handshake_deadline, "initialize", handshake_timeout_s)
         if err is not None or resp is None:
             result_doc["error"] = err or "initialize failed"
             result_doc["error_kind"] = err_kind or "run_error"
@@ -762,113 +1055,136 @@ def run_acp_session(
             result_doc["error_kind"] = "rpc_error"
             exit_code = 1
         else:
-            # 2. session/new
-            req_id += 1
-            _send_json({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "session/new",
-                "params": {
-                    "cwd": os.path.abspath(cwd),
-                    "mcpServers": [],
-                },
-            })
-            resp, err, err_kind = _wait_for_response(req_id, handshake_deadline, "session/new")
-            if err is not None or resp is None:
-                result_doc["error"] = err or "session/new failed"
-                result_doc["error_kind"] = err_kind or "run_error"
-                exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
-            elif "error" in resp:
-                rpc_err = resp["error"]
-                msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
-                result_doc["error"] = f"session/new RPC error: {msg_txt}"
-                result_doc["error_kind"] = "rpc_error"
+            init_res = resp.get("result")
+            proto_ver = init_res.get("protocolVersion") if isinstance(init_res, dict) else None
+            if (
+                not isinstance(init_res, dict)
+                or isinstance(proto_ver, bool)
+                or proto_ver != ACP_PROTOCOL_VERSION
+            ):
+                result_doc["error"] = (
+                    f"initialize returned unsupported protocolVersion: {proto_ver!r} "
+                    f"(expected {ACP_PROTOCOL_VERSION})"
+                )
+                result_doc["error_kind"] = "protocol_error"
                 exit_code = 1
             else:
-                sess_res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
-                session_id = sess_res.get("sessionId")
-                if not isinstance(session_id, str) or not session_id:
-                    result_doc["error"] = "session/new response missing sessionId"
-                    result_doc["error_kind"] = "protocol_error"
+                # 2. session/new
+                req_id += 1
+                _send_json({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": os.path.abspath(cwd),
+                        "mcpServers": [],
+                    },
+                })
+                resp, err, err_kind = _wait_for_response(
+                    req_id, handshake_deadline, "session/new", handshake_timeout_s
+                )
+                if err is not None or resp is None:
+                    result_doc["error"] = err or "session/new failed"
+                    result_doc["error_kind"] = err_kind or "run_error"
+                    exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
+                elif "error" in resp:
+                    rpc_err = resp["error"]
+                    msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
+                    result_doc["error"] = f"session/new RPC error: {msg_txt}"
+                    result_doc["error_kind"] = "rpc_error"
                     exit_code = 1
                 else:
-                    result_doc["session_id"] = session_id
-                    events_writer.write_event({"event": "session_created", "session_id": session_id})
+                    sess_res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                    session_id = sess_res.get("sessionId")
+                    if not isinstance(session_id, str) or not session_id:
+                        result_doc["error"] = "session/new response missing sessionId"
+                        result_doc["error_kind"] = "protocol_error"
+                        exit_code = 1
+                    else:
+                        result_doc["session_id"] = session_id
+                        events_writer.write_event({"event": "session_created", "session_id": session_id})
 
-                    # Optional model selection via advertised configOptions only
-                    config_err = False
-                    if model:
-                        found_cfg = _find_model_config_option(sess_res, model)
-                        if found_cfg is not None:
-                            cfg_id, cfg_val = found_cfg
+                        # Optional model selection via advertised configOptions only
+                        config_err = False
+                        if model:
+                            found_cfg = _find_model_config_option(sess_res, model)
+                            if found_cfg is not None:
+                                cfg_id, cfg_val = found_cfg
+                                req_id += 1
+                                _send_json({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "session/set_config_option",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "configId": cfg_id,
+                                        "value": cfg_val,
+                                    },
+                                })
+                                cfg_resp, cfg_e, cfg_ek = _wait_for_response(
+                                    req_id,
+                                    handshake_deadline,
+                                    "session/set_config_option",
+                                    handshake_timeout_s,
+                                )
+                                if cfg_e is not None or cfg_resp is None:
+                                    result_doc["error"] = cfg_e or "session/set_config_option failed"
+                                    result_doc["error_kind"] = cfg_ek or "run_error"
+                                    exit_code = 124 if cfg_ek == "timeout" else (143 if cfg_ek == "terminated" else 1)
+                                    config_err = True
+                                elif "error" in cfg_resp:
+                                    rpc_err = cfg_resp["error"]
+                                    msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
+                                    result_doc["error"] = f"session/set_config_option RPC error: {msg_txt}"
+                                    result_doc["error_kind"] = "rpc_error"
+                                    exit_code = 1
+                                    config_err = True
+                                else:
+                                    result_doc["model_applied"] = True
+                                    events_writer.write_event({
+                                        "event": "model_configured",
+                                        "config_id": cfg_id,
+                                        "model": cfg_val,
+                                    })
+
+                        if not config_err:
+                            # 3. session/prompt
                             req_id += 1
                             _send_json({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "method": "session/set_config_option",
+                                "method": "session/prompt",
                                 "params": {
                                     "sessionId": session_id,
-                                    "configId": cfg_id,
-                                    "value": cfg_val,
+                                    "prompt": [{"type": "text", "text": prompt_text}],
                                 },
                             })
-                            cfg_resp, cfg_e, cfg_ek = _wait_for_response(
-                                req_id, handshake_deadline, "session/set_config_option"
+                            resp, err, err_kind = _wait_for_response(
+                                req_id, overall_deadline, "session/prompt", timeout_s
                             )
-                            if cfg_e is not None or cfg_resp is None:
-                                result_doc["error"] = cfg_e or "session/set_config_option failed"
-                                result_doc["error_kind"] = cfg_ek or "run_error"
-                                exit_code = 124 if cfg_ek == "timeout" else (143 if cfg_ek == "terminated" else 1)
-                                config_err = True
-                            elif "error" in cfg_resp:
-                                rpc_err = cfg_resp["error"]
+                            if err is not None or resp is None:
+                                result_doc["error"] = err or "session/prompt failed"
+                                result_doc["error_kind"] = err_kind or "run_error"
+                                exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
+                                if err_kind in ("timeout", "terminated"):
+                                    cancel_ack = _cancel_active_prompt(session_id, req_id, err_kind)
+                            elif "error" in resp:
+                                rpc_err = resp["error"]
                                 msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
-                                result_doc["error"] = f"session/set_config_option RPC error: {msg_txt}"
+                                result_doc["error"] = f"session/prompt RPC error: {msg_txt}"
                                 result_doc["error_kind"] = "rpc_error"
                                 exit_code = 1
-                                config_err = True
                             else:
-                                result_doc["model_applied"] = True
+                                prompt_res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                                stop_reason = prompt_res.get("stopReason")
+                                result_doc["stop_reason"] = stop_reason if isinstance(stop_reason, str) else None
+                                if isinstance(prompt_res.get("usage"), dict):
+                                    usage_info = dict(prompt_res["usage"])
                                 events_writer.write_event({
-                                    "event": "model_configured",
-                                    "config_id": cfg_id,
-                                    "model": cfg_val,
+                                    "event": "prompt_finished",
+                                    "stop_reason": result_doc["stop_reason"],
                                 })
-
-                    if not config_err:
-                        # 3. session/prompt
-                        req_id += 1
-                        _send_json({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": "session/prompt",
-                            "params": {
-                                "sessionId": session_id,
-                                "prompt": [{"type": "text", "text": prompt_text}],
-                            },
-                        })
-                        resp, err, err_kind = _wait_for_response(req_id, overall_deadline, "session/prompt")
-                        if err is not None or resp is None:
-                            result_doc["error"] = err or "session/prompt failed"
-                            result_doc["error_kind"] = err_kind or "run_error"
-                            exit_code = 124 if err_kind == "timeout" else (143 if err_kind == "terminated" else 1)
-                        elif "error" in resp:
-                            rpc_err = resp["error"]
-                            msg_txt = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err)
-                            result_doc["error"] = f"session/prompt RPC error: {msg_txt}"
-                            result_doc["error_kind"] = "rpc_error"
-                            exit_code = 1
-                        else:
-                            prompt_res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
-                            stop_reason = prompt_res.get("stopReason")
-                            result_doc["stop_reason"] = stop_reason if isinstance(stop_reason, str) else None
-                            if isinstance(prompt_res.get("usage"), dict):
-                                usage_info = dict(prompt_res["usage"])
-                            events_writer.write_event({
-                                "event": "prompt_finished",
-                                "stop_reason": result_doc["stop_reason"],
-                            })
-                            exit_code = 0 if result_doc["stop_reason"] == "end_turn" else 1
+                                exit_code = 0 if result_doc["stop_reason"] == "end_turn" else 1
     except OSError as exc:
         result_doc["error"] = f"spawn/io error: {type(exc).__name__}: {exc}"
         result_doc["error_kind"] = "spawn_error"
@@ -880,10 +1196,15 @@ def run_acp_session(
     finally:
         stop_flag.set()
         if proc is not None:
+            eof_grace = 0.0
+            if result_doc["error"] is None and result_doc["stop_reason"] == "end_turn":
+                eof_grace = 1.0
+            elif cancel_ack:
+                eof_grace = 0.5
             _terminate_child(
                 proc,
                 job,
-                eof_grace_s=1.0 if (result_doc["error"] is None and result_doc["stop_reason"] == "end_turn") else 0.0,
+                eof_grace_s=eof_grace,
             )
             result_doc["agent_exit_code"] = proc.returncode
         if job is not None:
@@ -896,10 +1217,10 @@ def run_acp_session(
         if stdout_thread is not None:
             stdout_thread.join(timeout=1.0)
         if proc is not None:
-            for s in (proc.stdout, proc.stderr):
-                if s is not None:
+            for pipe, thread in ((proc.stdout, stdout_thread), (proc.stderr, stderr_thread)):
+                if pipe is not None and (thread is None or not thread.is_alive()):
                     try:
-                        s.close()
+                        pipe.close()
                     except OSError:
                         pass
         for sig, prev in prev_handlers.items():
@@ -908,14 +1229,35 @@ def run_acp_session(
             except (ValueError, OSError):
                 pass
 
-        result_doc["final_text"] = redact("".join(collected_text_parts))
-        result_doc["usage"] = _redact_obj(usage_info) if usage_info is not None else None
+        result_doc["final_text"] = redact(
+            "".join(collected_text_parts),
+            exact_values=exact_values,
+            jsonl=True,
+        )
+        result_doc["usage"] = (
+            redact_value(usage_info, exact_values=exact_values, jsonl=True)
+            if usage_info is not None
+            else None
+        )
         result_doc["events_truncated"] = events_writer.truncated
         result_doc["text_truncated"] = text_truncated
         if result_doc["error"] is not None:
-            result_doc["error"] = redact(str(result_doc["error"]))
-        if stderr_buf:
-            result_doc["stderr_tail"] = redact(stderr_buf.decode("utf-8", errors="replace"))
+            result_doc["error"] = redact(
+                str(result_doc["error"]),
+                exact_values=exact_values,
+                jsonl=True,
+            )
+        with stderr_lock:
+            stderr_snapshot = bytes(stderr_buf)
+        if stderr_snapshot:
+            result_doc["stderr_tail"] = redact(
+                stderr_snapshot.decode("utf-8", errors="replace"),
+                exact_values=exact_values,
+                jsonl=True,
+            )
+        safe_result_doc = redact_value(result_doc, exact_values=exact_values, jsonl=True)
+        result_doc.clear()
+        result_doc.update(safe_result_doc)
         events_writer.close()
         _atomic_write_json(result_path, result_doc)
 

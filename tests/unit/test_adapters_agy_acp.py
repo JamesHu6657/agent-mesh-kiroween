@@ -10,10 +10,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,7 +24,7 @@ from unittest import mock
 
 from mesh.adapters import acp_client
 from mesh.adapters.agy import AgyAdapter
-from mesh.adapters.agy_acp import AgyAcpAdapter
+from mesh.adapters.agy_acp import AgyAcpAdapter, _scan_events_fallback
 from mesh.adapters.base import (
     ADAPTER_ALLOWED_OPTIONS,
     EffortUnsupported,
@@ -158,6 +161,128 @@ class TestAcpClientPermissionsUnit(unittest.TestCase):
         )
         self.assertFalse(d_cancel["allowed"])
         self.assertEqual(d_cancel["outcome"], {"outcome": "cancelled"})
+
+    def test_edit_profile_fails_closed_on_missing_malformed_and_camelcase_paths(self) -> None:
+        in_file = os.path.join(self.worktree, "src", "ok.py")
+
+        # Missing target paths on edit/delete/move MUST fail closed (P1-1)
+        for kind in ("edit", "delete", "move"):
+            d_missing = acp_client.decide_permission("edit", self._params(kind), self.worktree)
+            self.assertFalse(d_missing["allowed"], f"{kind} without paths must fail closed")
+            self.assertIn("missing target paths", d_missing["reason"])
+
+            d_empty = acp_client.decide_permission(
+                "edit",
+                self._params(kind, locations=[], raw_input={}),
+                self.worktree,
+            )
+            self.assertFalse(d_empty["allowed"], f"{kind} with empty paths must fail closed")
+
+        # camelCase keys inside vs outside worktree
+        for key in ("filePath", "targetPath", "oldPath", "newPath", "destinationPath"):
+            d_in = acp_client.decide_permission(
+                "edit",
+                self._params("edit", raw_input={key: in_file}),
+                self.worktree,
+            )
+            self.assertTrue(d_in["allowed"], f"{key} inside worktree should be allowed")
+            d_out = acp_client.decide_permission(
+                "edit",
+                self._params("edit", raw_input={key: self.outside}),
+                self.worktree,
+            )
+            self.assertFalse(d_out["allowed"], f"{key} outside worktree must be denied")
+
+        # move with in-worktree locations + out-of-worktree camelCase newPath must be denied
+        d_move_escape = acp_client.decide_permission(
+            "edit",
+            self._params("move", locations=[{"path": in_file}], raw_input={"newPath": self.outside}),
+            self.worktree,
+        )
+        self.assertFalse(d_move_escape["allowed"])
+
+        # Dict entries inside rawInput.files / paths
+        d_dict_in = acp_client.decide_permission(
+            "edit",
+            self._params("edit", raw_input={"files": [{"filePath": "sub/a.py"}]}),
+            self.worktree,
+        )
+        self.assertTrue(d_dict_in["allowed"])
+
+        d_dict_out = acp_client.decide_permission(
+            "edit",
+            self._params("edit", raw_input={"files": [{"filePath": "sub/a.py"}, {"targetPath": self.outside}]}),
+            self.worktree,
+        )
+        self.assertFalse(d_dict_out["allowed"])
+
+        # Malformed / non-string values on recognized path keys fail closed
+        for bad_kwargs in (
+            {"raw_input": {"filePath": 123}},
+            {"raw_input": {"paths": "not-a-list"}},
+            {"raw_input": {"files": [{"unknownKey": "sub/a.py"}]}},
+            {"locations": ["not-a-dict"]},  # type: ignore[list-item]
+            {"locations": [{"path": in_file}], "raw_input": {"newPath": ["bad"]}},
+            {"locations": [{"path": in_file}], "raw_input": ["/etc/passwd"]},  # type: ignore[arg-type]
+        ):
+            d_bad = acp_client.decide_permission(
+                "edit",
+                self._params("edit", **bad_kwargs),
+                self.worktree,
+            )
+            self.assertFalse(d_bad["allowed"], f"malformed payload {bad_kwargs!r} must fail closed")
+
+    def test_path_containment_rejects_tilde_uri_drive_relative_and_symlinks(self) -> None:
+        # Tilde paths (P2-3)
+        for p in ("~", "~/.bashrc", "~root/.ssh/id_rsa", " ~/.bashrc"):
+            self.assertFalse(acp_client.is_path_within_worktree(p, self.worktree), p)
+
+        # URI schemes (P2-3)
+        for p in (
+            "file:///etc/passwd",
+            f"file://{os.path.join(self.worktree, 'a.py')}",
+            "file:/etc/passwd",
+            "http://example.com/file.txt",
+            "vscode-remote://ssh-remote/etc/passwd",
+        ):
+            self.assertFalse(acp_client.is_path_within_worktree(p, self.worktree), p)
+
+        # Windows drive-relative paths (P2-3)
+        for p in ("C:foo", "c:../bar", "D:"):
+            self.assertFalse(acp_client.is_path_within_worktree(p, self.worktree), p)
+
+        # Symlink inside worktree pointing outside worktree
+        if sys.platform != "win32":
+            link_path = os.path.join(self.worktree, "escape_link")
+            os.symlink(self.outside, link_path)
+            self.assertFalse(acp_client.is_path_within_worktree(link_path, self.worktree))
+
+        # Windows root-relative path rejected when sys.platform == "win32"
+        with mock.patch.object(acp_client.sys, "platform", "win32"):
+            self.assertFalse(acp_client.is_path_within_worktree("\\outside.txt", self.worktree))
+            self.assertFalse(acp_client.is_path_within_worktree("/outside.txt", self.worktree))
+
+        # Delegates to mesh.platform.paths.is_path_equal_or_parent
+        with mock.patch("mesh.adapters.acp_client.plat_paths.is_path_equal_or_parent", return_value=False) as m_cmp:
+            self.assertFalse(acp_client.is_path_within_worktree("sub/a.py", self.worktree))
+            m_cmp.assert_called_once()
+
+    def test_find_model_config_option_continues_past_non_list_options(self) -> None:
+        # P3-4: first matching model option has non-list options; second valid option must still be found
+        sess_res = {
+            "configOptions": [
+                {"id": "model", "category": "model", "options": "invalid"},
+                {
+                    "id": "model_v2",
+                    "category": "model",
+                    "options": [{"value": "gemini-acp-pro"}],
+                },
+            ]
+        }
+        self.assertEqual(
+            acp_client._find_model_config_option(sess_res, "gemini-acp-pro"),
+            ("model_v2", "gemini-acp-pro"),
+        )
 
 
 class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
@@ -440,14 +565,288 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
             run_dir=self.run_dir,
             profile="readonly",
             timeout_s=0.4,
-            env=_base_env({"FAKE_ACP_MODE": "timeout"}),
+            cancel_grace_s=0.2,
+            env=_base_env({"FAKE_ACP_MODE": "timeout", "FAKE_ACP_TRACE": self.trace_path}),
         )
         self.assertEqual(rc, 124)
         self.assertEqual(doc["error_kind"], "timeout")
         self.assertIn("timeout", doc["error"])
         self.assertIsNotNone(doc["agent_exit_code"])
+        # Verify session_cancel_sent event was recorded even when agent ignores it (P2-1)
+        with open(os.path.join(self.run_dir, acp_client.ACP_EVENTS_FILENAME), "r", encoding="utf-8") as f:
+            evs = [json.loads(line) for line in f if line.strip()]
+        cancel_evs = [e for e in evs if e.get("event") == "session_cancel_sent"]
+        self.assertEqual(len(cancel_evs), 1)
+        self.assertEqual(cancel_evs[0]["session_id"], "sess_fake_acp_1")
+        self.assertEqual(cancel_evs[0]["reason"], "timeout")
+        # P3-3: timeout maps to incomplete so supervisor preserves timeout semantics
         parsed = AgyAcpAdapter().parse(self.run_dir)
-        self.assertEqual(parsed.vendor_exit_meaning, "run_error")
+        self.assertEqual(parsed.vendor_exit_meaning, "incomplete")
+
+    def test_session_cancel_on_timeout_and_signal_with_ack(self) -> None:
+        # 1. Timeout triggers session/cancel and agent replies stopReason="cancelled" (P2-1)
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="wait for cancel",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=0.3,
+            cancel_grace_s=2.0,
+            env=_base_env({"FAKE_ACP_MODE": "cancel_ack", "FAKE_ACP_TRACE": self.trace_path}),
+        )
+        self.assertEqual(rc, 124)
+        self.assertEqual(doc["error_kind"], "timeout")
+        self.assertEqual(doc["stop_reason"], "cancelled")
+        self.assertEqual(doc["final_text"], "working before cancel")
+        trace = self._read_trace()
+        cancel_msgs = [m for m in trace if m.get("method") == "session/cancel"]
+        self.assertEqual(len(cancel_msgs), 1)
+        self.assertEqual(cancel_msgs[0]["params"], {"sessionId": "sess_fake_acp_1"})
+        parsed = AgyAcpAdapter().parse(self.run_dir)
+        self.assertEqual(parsed.vendor_exit_meaning, "incomplete")
+
+        # 2. Signal (SIGTERM) during session/prompt triggers session/cancel and clean ack (P2-1)
+        if sys.platform != "win32":
+            trace2 = os.path.join(self.tmp, "trace_sig.jsonl")
+            timer = threading.Timer(0.35, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            timer.start()
+            try:
+                rc_s, doc_s = acp_client.run_acp_session(
+                    agent_argv=_fake_agent_argv(),
+                    prompt_text="wait for sigterm",
+                    cwd=self.ws,
+                    run_dir=self.run_dir,
+                    profile="readonly",
+                    timeout_s=5.0,
+                    cancel_grace_s=2.0,
+                    env=_base_env({"FAKE_ACP_MODE": "cancel_ack", "FAKE_ACP_TRACE": trace2}),
+                )
+            finally:
+                timer.cancel()
+            self.assertEqual(rc_s, 143)
+            self.assertEqual(doc_s["error_kind"], "terminated")
+            self.assertEqual(doc_s["stop_reason"], "cancelled")
+            with open(trace2, "r", encoding="utf-8") as f:
+                t2 = [json.loads(line) for line in f if line.strip()]
+            self.assertTrue(any(m.get("method") == "session/cancel" for m in t2))
+            parsed_s = AgyAcpAdapter().parse(self.run_dir)
+            self.assertEqual(parsed_s.vendor_exit_meaning, "incomplete")
+
+    def test_handshake_timeout_message_uses_handshake_timeout_s(self) -> None:
+        # P3-2: timeout during initialize reports handshake_timeout_s, not timeout_s
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="hi",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=10.0,
+            handshake_timeout_s=0.3,
+            env=_base_env({"FAKE_ACP_MODE": "timeout_init"}),
+        )
+        self.assertEqual(rc, 124)
+        self.assertEqual(doc["error_kind"], "timeout")
+        self.assertIn("0.3s", doc["error"])
+        self.assertNotIn("10.0s", doc["error"])
+
+    def test_initialize_validates_protocol_version_and_bool_id(self) -> None:
+        # P2-4: missing, wrong, bool, string, or non-dict protocolVersion fails closed
+        for bad_ver in ("__OMIT__", "2", "__TRUE__", "__STR1__", "__NON_DICT__"):
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="hi",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=5.0,
+                env=_base_env({"FAKE_ACP_MODE": "happy", "FAKE_ACP_PROTO_VER": bad_ver}),
+            )
+            self.assertEqual(rc, 1, f"bad protocolVersion {bad_ver!r} must fail")
+            self.assertEqual(doc["error_kind"], "protocol_error", bad_ver)
+
+        # P3-4: boolean id=True response must NOT match expected_id=1
+        rc_b, doc_b = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="bool id check",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=5.0,
+            env=_base_env({"FAKE_ACP_MODE": "bool_id_then_ok"}),
+        )
+        self.assertEqual(rc_b, 0, doc_b)
+        self.assertEqual(doc_b["stop_reason"], "end_turn")
+
+    def test_oversized_line_without_newline_aborts_immediately(self) -> None:
+        # P2-5: oversized stdout line without trailing '\n' must NOT stall until timeout_s
+        t0 = time.monotonic()
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="huge no nl",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=10.0,
+            max_line_bytes=512,
+            env=_base_env({
+                "FAKE_ACP_MODE": "oversized_line_no_nl",
+                "FAKE_ACP_OVERSIZED_BYTES": "1024",
+            }),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(doc["error_kind"], "oversized_output")
+        self.assertEqual(doc["oversized_lines"], 1)
+        self.assertLess(elapsed, 4.0, f"oversized line without newline stalled for {elapsed:.2f}s")
+
+    def test_lone_surrogates_do_not_crash_json_persistence(self) -> None:
+        # P2-6: lone UTF-16 surrogates must be safely escaped so acp-result.json is written
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="surrogates",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=5.0,
+            env=_base_env({"FAKE_ACP_MODE": "lone_surrogate"}),
+        )
+        self.assertEqual(rc, 0, doc)
+        result_path = os.path.join(self.run_dir, acp_client.ACP_RESULT_FILENAME)
+        events_path = os.path.join(self.run_dir, acp_client.ACP_EVENTS_FILENAME)
+        self.assertTrue(os.path.isfile(result_path))
+        self.assertTrue(os.path.isfile(events_path))
+        with open(result_path, "r", encoding="utf-8") as f:
+            raw_res = f.read()
+        parsed_doc = json.loads(raw_res)
+        self.assertEqual(parsed_doc["stop_reason"], "end_turn")
+        self.assertIn("before ", parsed_doc["final_text"])
+        parsed = AgyAcpAdapter().parse(self.run_dir)
+        self.assertIsNone(parsed.vendor_exit_meaning)
+
+    def test_posix_session_preservation_and_mesh_run_id_env(self) -> None:
+        # P1-2: _build_agent_env preserves MESH_RUN_ID while stripping MESH_TOKEN
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MESH_RUN_ID": "run_test_12345",
+                "MESH_TOKEN": "tok_secret_should_strip_999",
+                "FAKE_ACP_MODE": "env_and_pgid",
+            },
+            clear=False,
+        ):
+            built = acp_client._build_agent_env(None)
+            self.assertEqual(built.get("MESH_RUN_ID"), "run_test_12345")
+            self.assertNotIn("MESH_TOKEN", built)
+
+            # End-to-end with env=None: verify child inherits MESH_RUN_ID and POSIX session
+            rc, doc = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="check env & pgid",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=5.0,
+                env=None,
+            )
+        self.assertEqual(rc, 0, doc)
+        info = json.loads(doc["final_text"])
+        self.assertEqual(info["mesh_run_id"], "run_test_12345")
+        self.assertIsNone(info["mesh_token"])
+        if sys.platform != "win32":
+            self.assertEqual(info["sid"], os.getsid(os.getpid()))
+            self.assertEqual(info["pgid"], info["pid"])
+
+    def test_sigbreak_registered_on_windows_when_present(self) -> None:
+        # P2-2: signal.SIGBREAK is registered and restored when available
+        registered: List[int] = []
+        restored: List[int] = []
+        orig_getsignal = signal.getsignal
+        orig_signal = signal.signal
+        fake_sigbreak = 21
+
+        def fake_get(sig: int) -> Any:
+            if sig == fake_sigbreak:
+                return "ORIG_SIGBREAK"
+            return orig_getsignal(sig)
+
+        def fake_set(sig: int, handler: Any) -> Any:
+            if sig == fake_sigbreak:
+                if handler == "ORIG_SIGBREAK":
+                    restored.append(sig)
+                else:
+                    registered.append(sig)
+                return "ORIG_SIGBREAK"
+            return orig_signal(sig, handler)
+
+        with mock.patch.object(signal, "SIGBREAK", fake_sigbreak, create=True), \
+                mock.patch.object(signal, "getsignal", side_effect=fake_get), \
+                mock.patch.object(signal, "signal", side_effect=fake_set):
+            rc, _ = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="sigbreak check",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=5.0,
+                env=_base_env({"FAKE_ACP_MODE": "happy"}),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(registered, [fake_sigbreak])
+        self.assertEqual(restored, [fake_sigbreak])
+
+    def test_stderr_tail_keeps_trailing_bytes_not_head(self) -> None:
+        # P3-1: rolling stderr tail retains late fatal errors instead of head noise
+        rc, doc = acp_client.run_acp_session(
+            agent_argv=_fake_agent_argv(),
+            prompt_text="stderr tail",
+            cwd=self.ws,
+            run_dir=self.run_dir,
+            profile="readonly",
+            timeout_s=5.0,
+            max_stderr_bytes=128,
+            env=_base_env({"FAKE_ACP_MODE": "stderr_overflow"}),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FATAL TRAILING: 401 Unauthorized", doc["stderr_tail"])
+        self.assertNotIn("HEAD_NOISE_START", doc["stderr_tail"])
+        self.assertLessEqual(len(doc["stderr_tail"].encode("utf-8")), 128)
+        parsed = AgyAcpAdapter().parse(self.run_dir)
+        self.assertEqual(parsed.vendor_exit_meaning, "auth_failed")
+
+    def test_pipe_close_skipped_while_reader_thread_alive(self) -> None:
+        # P2-7: main thread must NOT close proc.stdout/stderr if reader thread is still alive
+        alive_pipe = mock.MagicMock()
+        dead_pipe = mock.MagicMock()
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.stdout = alive_pipe
+        fake_proc.stderr = dead_pipe
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+
+        fake_stdout_thread = mock.MagicMock()
+        fake_stdout_thread.is_alive.return_value = True
+        fake_stderr_thread = mock.MagicMock()
+        fake_stderr_thread.is_alive.return_value = False
+        threads_iter = iter([fake_stdout_thread, fake_stderr_thread])
+
+        with mock.patch("mesh.adapters.acp_client.subprocess.Popen", return_value=fake_proc), \
+                mock.patch("mesh.adapters.acp_client.threading.Thread", side_effect=lambda *a, **kw: next(threads_iter)), \
+                mock.patch("mesh.adapters.acp_client._terminate_child"):
+            rc, _ = acp_client.run_acp_session(
+                agent_argv=["fake"],
+                prompt_text="hi",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=0.1,
+                handshake_timeout_s=0.1,
+                env=_base_env(),
+            )
+        self.assertEqual(rc, 124)
+        alive_pipe.close.assert_not_called()
+        dead_pipe.close.assert_called_once()
 
     def test_oversized_output_bounding_chunks_and_line(self) -> None:
         # 1. Many chunks exceed max_text_bytes and max_events_bytes
@@ -520,6 +919,43 @@ class TestAcpClientEndToEndFakeAgent(unittest.TestCase):
         self.assertNotIn("sk-ant-api03-", doc_s["final_text"])
         with open(os.path.join(self.run_dir, acp_client.ACP_EVENTS_FILENAME), "r", encoding="utf-8") as f:
             self.assertNotIn("sk-ant-api03-", f.read())
+
+        # P1-3: jsonl=True redaction covers credential JSON keys, URL userinfo passwords,
+        # dict keys, usage, stderr_tail, and dynamic MESH_TOKEN env values.
+        exact_tok = "mesh-exact-token-9876543210"
+        with mock.patch.dict(os.environ, {"MESH_TOKEN": exact_tok}, clear=False):
+            rc_j, doc_j = acp_client.run_acp_session(
+                agent_argv=_fake_agent_argv(),
+                prompt_text="redact jsonl",
+                cwd=self.ws,
+                run_dir=self.run_dir,
+                profile="readonly",
+                timeout_s=10.0,
+                env=_base_env({
+                    "FAKE_ACP_MODE": "secret_redact_jsonl",
+                    "FAKE_ACP_SECRET_VAL": exact_tok,
+                }),
+            )
+        self.assertEqual(rc_j, 0, doc_j)
+        with open(os.path.join(self.run_dir, acp_client.ACP_EVENTS_FILENAME), "r", encoding="utf-8") as f:
+            events_raw = f.read()
+        with open(os.path.join(self.run_dir, acp_client.ACP_RESULT_FILENAME), "r", encoding="utf-8") as f:
+            result_raw = f.read()
+        for leaked in (
+            "raw-api-key-should-not-leak",
+            "raw-password-should-not-leak",
+            "auth-header-secret-999",
+            "session_cookie_secret_888",
+            "urlpass_secret_777",
+            "chunkpass_secret_666",
+            "errpass_secret_555",
+            "usage-api-key-secret-444",
+            exact_tok,
+        ):
+            self.assertNotIn(leaked, events_raw, f"secret leaked in acp-events.jsonl: {leaked}")
+            self.assertNotIn(leaked, result_raw, f"secret leaked in acp-result.json: {leaked}")
+        # Legitimate integer usage metrics remain intact
+        self.assertEqual(doc_j["usage"]["inputTokens"], 5)
 
 
 class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
@@ -632,6 +1068,7 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
         # 5. Stop reasons & unsafe session_id
         for stop_reason, expected_meaning in (
             ("end_turn", None),
+            ("cancelled", "incomplete"),
             ("max_turn_requests", "turn_limit"),
             ("max_tokens", "output_truncated"),
             ("refusal", "run_error"),
@@ -652,6 +1089,42 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
             self.assertEqual(res.vendor_exit_meaning, expected_meaning, stop_reason)
             self.assertIsNone(res.session_id)
             self.assertEqual(res.final_text, "hello")
+
+        # 6. P3-3: timeout & terminated error_kinds map to incomplete
+        for ek in ("timeout", "terminated"):
+            with open(res_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "session_id": "sess_1",
+                        "stop_reason": "cancelled",
+                        "final_text": "",
+                        "error": ek,
+                        "error_kind": ek,
+                    },
+                    f,
+                )
+            res = self.adapter.parse(self.run_dir)
+            self.assertEqual(res.vendor_exit_meaning, "incomplete", ek)
+
+        # 7. P3-4: _scan_events_fallback bounds accumulated text size
+        big_events = os.path.join(self.tmp, "big_events.jsonl")
+        with open(big_events, "w", encoding="utf-8") as f:
+            for i in range(20):
+                f.write(
+                    json.dumps({
+                        "event": "session_update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"chunk{i:02d}_" + ("Z" * 30)},
+                            }
+                        },
+                    }) + "\n"
+                )
+        fb_bounded = _scan_events_fallback(big_events, max_text_bytes=128)
+        self.assertTrue(fb_bounded["text_truncated"])
+        self.assertLessEqual(len(fb_bounded["text"].encode("utf-8")), 128)
 
     def test_probe_mocks_version_and_help_never_runs_acp(self) -> None:
         # Not installed
@@ -714,14 +1187,17 @@ class TestAgyAcpAdapterBuildParseProbeAndGrouping(unittest.TestCase):
 
         def fake_resolve(ad_self: Any, binary_path: Optional[str] = None) -> Optional[str]:
             if ad_self.id in ("claude", "agy-acp"):
-                return f"/usr/local/bin/{ad_self.binary_names[0]}"
+                return f"/fake/bin/{ad_self.binary_names[0]}"
             return None
 
         def fake_cmd(argv: List[str], timeout_s: float = 5.0, **_kw: Any) -> ReadonlyCmdResult:
             return ReadonlyCmdResult(0, "1.6.0", "", "h", "1.6.0")
 
+        mocked_auth = {"state": "unknown", "method": "none", "detail": "mocked"}
         with mock.patch("mesh.adapters.base.Adapter.resolve_binary", new=fake_resolve), \
-                mock.patch("mesh.adapters.base.run_readonly_cmd", side_effect=fake_cmd):
+                mock.patch("mesh.adapters.base.run_readonly_cmd", side_effect=fake_cmd), \
+                mock.patch("mesh.adapters.claude.run_readonly_cmd", side_effect=fake_cmd), \
+                mock.patch.object(DesktopBridge, "_passive_cli_auth_probe", return_value=mocked_auth):
             res = bridge.detect_local_clis()
 
         self.assertTrue(res["ok"], res)

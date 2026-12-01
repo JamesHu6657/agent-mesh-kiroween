@@ -100,6 +100,10 @@ def main() -> int:
                 sys.stderr.write("fake acp fatal init crash\n")
                 sys.stderr.flush()
                 return 2
+            if mode == "stderr_overflow":
+                sys.stderr.write("HEAD_NOISE_START_" + ("X" * 1024) + "\nFATAL TRAILING: 401 Unauthorized\n")
+                sys.stderr.flush()
+                return 2
             if mode == "malformed_init":
                 sys.stdout.write("{not-valid-json-init\n")
                 sys.stdout.flush()
@@ -107,14 +111,30 @@ def main() -> int:
             if mode == "timeout_init":
                 time.sleep(30)
                 return 0
+            if mode == "bool_id_then_ok":
+                _send({"jsonrpc": "2.0", "id": True, "result": {"protocolVersion": 999}})
+            proto_override = os.environ.get("FAKE_ACP_PROTO_VER")
+            if proto_override == "__NON_DICT__":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": ["not-an-object"]})
+                continue
+            init_result: Dict[str, Any] = {
+                "agentCapabilities": {"loadSession": False},
+                "agentInfo": {"name": "fake-acp-agent", "version": "0.1.0"},
+            }
+            if proto_override is None:
+                init_result["protocolVersion"] = 1
+            elif proto_override == "__OMIT__":
+                pass
+            elif proto_override == "__TRUE__":
+                init_result["protocolVersion"] = True
+            elif proto_override == "__STR1__":
+                init_result["protocolVersion"] = "1"
+            else:
+                init_result["protocolVersion"] = int(proto_override)
             _send({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "protocolVersion": 1,
-                    "agentCapabilities": {"loadSession": False},
-                    "agentInfo": {"name": "fake-acp-agent", "version": "0.1.0"},
-                },
+                "result": init_result,
             })
             continue
 
@@ -167,11 +187,106 @@ def main() -> int:
                 time.sleep(30)
                 return 0
 
+            if mode == "cancel_ack":
+                _send_chunk(session_id, "working before cancel")
+                # Wait for client's session/cancel notification
+                while True:
+                    cmsg = _read_msg()
+                    if cmsg is None:
+                        return 0
+                    if cmsg.get("method") == "session/cancel":
+                        _send({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"stopReason": "cancelled"},
+                        })
+                        break
+                continue
+
             if mode == "oversized_line":
                 nbytes = int(os.environ.get("FAKE_ACP_OVERSIZED_BYTES", "4096"))
                 sys.stdout.write('{"jsonrpc":"2.0","pad":"' + ("A" * nbytes) + '"}\n')
                 sys.stdout.flush()
                 return 0
+
+            if mode == "oversized_line_no_nl":
+                nbytes = int(os.environ.get("FAKE_ACP_OVERSIZED_BYTES", "1024"))
+                sys.stdout.write('{"jsonrpc":"2.0","pad":"' + ("A" * nbytes))
+                sys.stdout.flush()
+                time.sleep(30)
+                return 0
+
+            if mode == "lone_surrogate":
+                sys.stdout.write(
+                    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'
+                    + session_id
+                    + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before \\ud800 after \\udfff"}}}}\n'
+                )
+                sys.stdout.flush()
+                sys.stdout.write(
+                    '{"jsonrpc":"2.0","id":'
+                    + json.dumps(req_id)
+                    + ',"result":{"stopReason":"'
+                    + stop_reason
+                    + '","usage":{"note":"surr\\ud800"}}}\n'
+                )
+                sys.stdout.flush()
+                continue
+
+            if mode == "env_and_pgid":
+                info: Dict[str, Any] = {
+                    "pid": os.getpid(),
+                    "mesh_run_id": os.environ.get("MESH_RUN_ID"),
+                    "mesh_token": os.environ.get("MESH_TOKEN"),
+                }
+                if hasattr(os, "getpgid"):
+                    info["pgid"] = os.getpgid(0)
+                if hasattr(os, "getsid"):
+                    info["sid"] = os.getsid(0)
+                _send_chunk(session_id, json.dumps(info, sort_keys=True))
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop_reason}})
+                continue
+
+            if mode == "secret_redact_jsonl":
+                mesh_tok = os.environ.get("FAKE_ACP_SECRET_VAL", "mesh-exact-token-9876543210")
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "rawInput": {
+                                "api_key": "raw-api-key-should-not-leak",
+                                "password": "raw-password-should-not-leak",
+                                "authorization": "Bearer auth-header-secret-999",
+                                "cookie": "session_cookie_secret_888",
+                                "endpoint": "https://alice:urlpass_secret_777@example.com/repo",
+                                f"key_with_{mesh_tok}": "val",
+                            },
+                        },
+                    },
+                })
+                _send_chunk(
+                    session_id,
+                    f"url=https://bob:chunkpass_secret_666@example.com/x exact={mesh_tok}",
+                )
+                sys.stderr.write(
+                    f"stderr_url=https://carol:errpass_secret_555@example.com/y exact={mesh_tok}\n"
+                )
+                sys.stderr.flush()
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": stop_reason,
+                        "usage": {
+                            "inputTokens": 5,
+                            "api_key": "usage-api-key-secret-444",
+                        },
+                    },
+                })
+                continue
 
             if mode == "oversized_chunks":
                 count = int(os.environ.get("FAKE_ACP_CHUNK_COUNT", "40"))
