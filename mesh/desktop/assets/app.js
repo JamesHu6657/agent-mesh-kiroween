@@ -197,8 +197,8 @@
                 if (res && res.ok && res.data) {
                   synced = true;
                   STATE.desktopPrefs = Object.assign({}, STATE.desktopPrefs, res.data);
-                  if (I18N && typeof I18N.setSystemLang === "function" && res.data.effective_language) {
-                    I18N.setSystemLang(res.data.effective_language);
+                  if (I18N && typeof I18N.setSystemLang === "function" && res.data.system_language) {
+                    I18N.setSystemLang(res.data.system_language);
                   }
                   if (getLanguage() !== beforeEffective) {
                     applyI18nToDom();
@@ -1566,8 +1566,8 @@
         if (prefRes && prefRes.ok && prefRes.data) {
           STATE.desktopPrefs = Object.assign({}, STATE.desktopPrefs, prefRes.data);
           const beforeEffective = getLanguage();
-          if (I18N && typeof I18N.setSystemLang === "function" && prefRes.data.effective_language) {
-            I18N.setSystemLang(prefRes.data.effective_language);
+          if (I18N && typeof I18N.setSystemLang === "function" && prefRes.data.system_language) {
+            I18N.setSystemLang(prefRes.data.system_language);
           }
           const localPref = getLanguagePref();
           const remotePref = prefRes.data.language;
@@ -1579,8 +1579,8 @@
             const syncRes = await window.pywebview.api.set_desktop_prefs({ language: localPref });
             if (syncRes && syncRes.ok && syncRes.data) {
               STATE.desktopPrefs = Object.assign({}, STATE.desktopPrefs, syncRes.data);
-              if (I18N && typeof I18N.setSystemLang === "function" && syncRes.data.effective_language) {
-                I18N.setSystemLang(syncRes.data.effective_language);
+              if (I18N && typeof I18N.setSystemLang === "function" && syncRes.data.system_language) {
+                I18N.setSystemLang(syncRes.data.system_language);
               }
             }
           }

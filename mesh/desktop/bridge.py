@@ -46,7 +46,12 @@ from mesh.core.paths import (
     write_autostart_hold,
 )
 from mesh.core.redact import redact, redact_value
-from mesh.desktop.i18n import normalize_language_pref, resolve_effective_language, tr as _tr
+from mesh.desktop.i18n import (
+    detect_system_language,
+    normalize_language_pref,
+    resolve_effective_language,
+    tr as _tr,
+)
 from mesh.desktop.state import DesktopStateStore
 from mesh.errors import MeshError
 from mesh.platform import _win32_cred as win_cred
@@ -2271,11 +2276,14 @@ class DesktopBridge:
             tray_active = bool(self._tray is not None and getattr(self._tray, "active", False))
         cred_supported = self._cred_supported()
         cred_present = self._cred_present() if cred_supported else False
+        system_lang = detect_system_language()
+        effective_lang = resolve_effective_language(lang_pref) if lang_pref != "auto" else system_lang
         return _success_envelope(
             {
                 "close_to_tray": bool(prefs.get("close_to_tray", True)),
                 "language": lang_pref,
-                "effective_language": resolve_effective_language(lang_pref),
+                "effective_language": effective_lang,
+                "system_language": system_lang,
                 "tray_active": tray_active,
                 "tray_supported": sys.platform == "win32",
                 "stored_credential_supported": cred_supported,
@@ -2315,7 +2323,15 @@ class DesktopBridge:
                     details={"param": "language"},
                 )
             allowed_updates["language"] = norm_lang
+        if not allowed_updates:
+            return self.desktop_prefs()
         updated = self._state_store.update_prefs(allowed_updates)
+        if updated is None:
+            return _error_envelope(
+                c.INTERNAL_ERROR,
+                self._t("保存桌面偏好设置失败", "Failed to save desktop preferences"),
+                exit_code=c.EXIT_INTERNAL,
+            )
         if "language" in allowed_updates:
             with self._lock:
                 self._language_pref = str(updated.get("language", "auto"))

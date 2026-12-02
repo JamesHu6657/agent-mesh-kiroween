@@ -205,8 +205,8 @@ class DesktopStateStore:
                     prefs["language"] = norm_lang
         return prefs
 
-    def update_prefs(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        """Persist whitelisted non-sensitive desktop preferences and return the resulting prefs."""
+    def update_prefs(self, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Persist whitelisted non-sensitive desktop preferences and return the resulting prefs, or None on failure."""
         with self._lock:
             doc = self._read_raw_locked()
             by_home = doc.get("by_home")
@@ -216,17 +216,19 @@ class DesktopStateStore:
             if not isinstance(entry, dict):
                 entry = {}
             cur = entry.get("prefs")
+            scoped_prefs = isinstance(cur, dict)
+            seed = cur if scoped_prefs else (doc.get("prefs") if isinstance(doc.get("prefs"), dict) else None)
             prefs: Dict[str, Any] = {
                 "close_to_tray": True,
                 "tray_hint_shown": False,
                 "language": "auto",
             }
-            if isinstance(cur, dict):
+            if isinstance(seed, dict):
                 for key in _ALLOWED_PREF_KEYS:
-                    if key in cur and isinstance(cur[key], bool):
-                        prefs[key] = cur[key]
-                if "language" in cur:
-                    norm_lang = normalize_language_pref(cur["language"])
+                    if key in seed and isinstance(seed[key], bool):
+                        prefs[key] = seed[key]
+                if scoped_prefs and "language" in seed:
+                    norm_lang = normalize_language_pref(seed["language"])
                     if norm_lang is not None:
                         prefs["language"] = norm_lang
             if isinstance(updates, dict):
@@ -240,8 +242,17 @@ class DesktopStateStore:
             entry["prefs"] = prefs
             by_home[self.home_key] = entry
             doc["version"] = 1
-            global_prefs = {key: prefs[key] for key in _ALLOWED_PREF_KEYS if key in prefs}
+            existing_global = doc.get("prefs") if isinstance(doc.get("prefs"), dict) else {}
+            global_prefs: Dict[str, Any] = {}
+            for key in _ALLOWED_PREF_KEYS:
+                if isinstance(updates, dict) and key in updates and isinstance(updates[key], bool):
+                    global_prefs[key] = prefs[key]
+                elif key in existing_global and isinstance(existing_global[key], bool):
+                    global_prefs[key] = existing_global[key]
+                elif key in prefs:
+                    global_prefs[key] = prefs[key]
             doc["prefs"] = global_prefs
             doc["by_home"] = by_home
-            self._write_raw_locked(doc)
+            if not self._write_raw_locked(doc):
+                return None
             return dict(prefs)

@@ -13,7 +13,6 @@ import os
 import sys
 from typing import Optional
 
-VALID_LANGUAGE_PREFS = ("auto", "en", "zh-CN")
 SUPPORTED_LANGUAGES = ("en", "zh-CN")
 
 # Windows primary language ID for Chinese (LANG_CHINESE = 0x04)

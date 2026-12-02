@@ -375,7 +375,7 @@ class TestDesktopStaticAssetsSmoke(unittest.TestCase):
         self.assertIn('id="btnWizardLang"', html)
 
         # Every data-i18n* key in index.html must exist in DOM_STRINGS with non-empty zh and en
-        html_keys = set(re.findall(r'data-i18n(?:-[a-z]+)?="([^"]+)"', html))
+        html_keys = set(re.findall(r'data-i18n(?:-[a-z-]+)?="([^"]+)"', html))
         self.assertGreaterEqual(len(html_keys), 80)
         dom_entries = {}
         for m in re.finditer(
