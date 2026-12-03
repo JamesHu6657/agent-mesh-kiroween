@@ -58,7 +58,10 @@ real end-to-end readonly tasks; `devin` 3000.14.30821 passes smoke evidence too 
 on an explicit launch hold); the `agy` 1.5.12 and `vibe` 3.1.0 smoke results pass the headless
 case and fail the SIGTERM case (S-X-6), so both launch with a
 warning in `warn` mode and are refused in `strict` mode. Explicit launch holds apply in both
-modes. `hermes` and `openclaw` are stubs and never launch. The `fake` test double launches
+modes. The opt-in `agy-acp` adapter (`agy acp` over Mesh's ACP stdio client) has no
+committed smoke evidence yet (its tests use a mock ACP agent only), so it launches with a
+`no_smoke_evidence` warning in `warn` mode and is refused in `strict` mode. `hermes` and
+`openclaw` are stubs and never launch. The `fake` test double launches
 only when meshd runs with `MESH_TESTING=1`. Inbox-mode execution (leases, fencing,
 heartbeat, submit) is available for any agent. `docs/adapters.md` has the per-adapter
 status and case results.
@@ -333,7 +336,7 @@ Mesh has no magic push. The following table is the concrete delivery mechanism.
 
 | Agent kind | How it receives work | What wakes it | Status |
 |---|---|---|---|
-| **launch** executor (headless CLI: droid/kiro/codex/claude/agy/vibe/devin) | Mesh starts a **new headless run for every attempt**. For rework or retry it resumes the vendor session only if that adapter's resume capability is smoke-verified and a session id was captured; otherwise it starts a fresh process with the previous deliverable and the feedback in the prompt. | The scheduler | Available for vendor CLIs: with the default `adapter.evidence_mode = "warn"` any installed, non-held vendor adapter launches (a warning names missing or stale evidence); with `strict` only those whose committed evidence passes (droid 1.6.0, kiro-cli 3.1.0, codex 0.166.0, and claude 2.1.325 today; devin stays on an explicit launch hold). The `fake` test double needs `MESH_TESTING=1` |
+| **launch** executor (headless CLI: droid/kiro/codex/claude/agy/agy-acp/vibe/devin) | Mesh starts a **new headless run for every attempt**. For rework or retry it resumes the vendor session only if that adapter's resume capability is smoke-verified and a session id was captured; otherwise it starts a fresh process with the previous deliverable and the feedback in the prompt. | The scheduler | Available for vendor CLIs: with the default `adapter.evidence_mode = "warn"` any installed, non-held vendor adapter launches (a warning names missing or stale evidence); with `strict` only those whose committed evidence passes (droid 1.6.0, kiro-cli 3.1.0, codex 0.166.0, and claude 2.1.325 today; devin stays on an explicit launch hold). The `fake` test double needs `MESH_TESTING=1` |
 | **launch** lead | A lead turn: a new headless run in the lead's own directory, again resuming only if verified. | The scheduler, after pending lead messages pass the debounce | Available only for the `fake` test double (`MESH_TESTING=1`) by default. Vendor launch leads are refused by default (rc 13 `ADAPTER_UNSUPPORTED`, `vendor_lead_m3_lite`; existing turns emit `lead.turn_refused`); use an inbox lead for vendors, or opt in directly via `mesh config set lead.vendor_leads true --user` (follows `adapter.evidence_mode` identically to workers: `"warn"` launches with an evidence warning, `"strict"` requires valid probe + smoke evidence; `lead.profile` defaults to `readonly`; `devin` launch hold and `hermes`/`openclaw` stubs stay refused) |
 | **inbox** agent (an already-running process: a chat bot, an interactive CLI session the user keeps open, any agent that can run shell commands) | The agent calls **`mesh inbox wait --timeout N`**, which blocks on the daemon IPC socket/pipe with no model tokens, or calls **`mesh inbox list`** on its own schedule. It then acknowledges with **`mesh inbox ack <msg>`**. | Only its own next `inbox wait`/`list` call | Available now |
 | **user** | The user inbox (`mesh inbox list --user`), plus copies of user-facing messages in the **origin agent's** inbox for relaying. No external notification hook is implemented. | The user or the origin agent | Available now |
@@ -420,8 +423,9 @@ Mesh has no magic push. The following table is the concrete delivery mechanism.
   inline JSON. A value that is neither an existing file nor JSON is reported as
   `file not found: PATH (and not valid inline JSON)`.
 
-**Mesh cannot push into an interactive TUI.** Injecting text into a running
-interactive session (ACP or JSON-RPC push) is not implemented.
+**Mesh cannot push into an interactive TUI.** Injecting text into a session the user
+already has open (ACP or JSON-RPC push) is not implemented. The `agy-acp` adapter is
+different: it starts its own `agy acp` process for each run, like the other launch adapters.
 
 ---
 
